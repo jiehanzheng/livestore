@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 
-const [bundle, producer] = process.argv.slice(2);
+const [producer] = process.argv.slice(2);
 const read = (file) => JSON.parse(fs.readFileSync(file));
 const hash = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: "inherit" });
@@ -17,14 +17,30 @@ const tools = {
   platform: query(process.env.PNPM_PLATFORM, "--version"),
 };
 assert.deepEqual(tools, policy.tools);
-assert.equal(hash(bundle), policy.bundle);
-run("git", "clone", "--branch", "sdk-reviewed", bundle, "source");
-run("git", "-C", "source", "fsck", "--connectivity-only", "--no-dangling");
+// The maintained adapters come from a separate line of history. Fetch both
+// immutable revisions even if the public branches have since moved forward.
+run("git", "init", "--quiet", "source");
+run(
+  "git",
+  "-C",
+  "source",
+  "fetch",
+  "--atomic",
+  "--no-tags",
+  "--no-recurse-submodules",
+  policy.repository,
+  policy.source + ":refs/verified/sdk",
+  policy.retained + ":refs/verified/retained",
+);
+run("git", "-C", "source", "fsck", "--full", "--no-dangling");
+assert.equal(git("rev-parse", "refs/verified/sdk"), policy.source);
+assert.equal(git("rev-parse", "refs/verified/retained"), policy.retained);
+run("git", "-C", "source", "checkout", "--quiet", "--detach", policy.source);
 run("git", "-C", "source", "merge-base", "--is-ancestor", policy.stable, policy.source);
 run("git", "-C", "source", "diff", "--check", policy.stable, policy.source);
 function clean() {
   assert.equal(git("rev-parse", "HEAD"), policy.source);
-  assert.equal(git("rev-parse", "origin/sdk-retained-input"), policy.retained);
+  assert.equal(git("rev-parse", "refs/verified/retained"), policy.retained);
   assert.equal(git("status", "--porcelain", "--ignored", "--untracked-files=all"), "");
   assert(
     !git("ls-files", "-v")
