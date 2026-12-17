@@ -12,7 +12,13 @@ import { createExpoLeader } from './leader.ts'
 import type { ExpoStorage } from './paths.ts'
 import { createSqliteFactory } from './sqlite.ts'
 
-export type ExpoAdapterOptions = { clientId: string; storage?: ExpoStorage; sync?: SyncOptions }
+export type ExpoAdapterOptions = {
+  clientId: string
+  storage?: ExpoStorage
+  sync?: SyncOptions
+  /** Only the owner that atomically allocated this replica may request creation. */
+  sourceOpenMode?: 'create' | 'existing'
+}
 
 export const makeOwnedAdapter = function (options: ExpoAdapterOptions): { adapter: Adapter; assertClosed(): void } {
   const factory = createSqliteFactory()

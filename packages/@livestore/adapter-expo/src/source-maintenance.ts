@@ -1,7 +1,7 @@
 import { Directory, File } from 'expo-file-system'
 
 import { liveStoreStorageFormatVersion } from '@livestore/common'
-import { fromSyncSource, SourceIdentity } from '@livestore/common/source-db'
+import { fromSyncSource, SourceFormat } from '@livestore/common/source-db'
 import {
   SourceMaintenanceError,
   type ApplicationBinding,
@@ -83,7 +83,7 @@ export const makeExpoSourceMaintenanceOpener = ({
         }).pipe(Effect.mapError((cause) => new SourceMaintenanceError('expo-retained-open', cause))),
         (source) => source.close.pipe(Effect.orDie),
       )
-      yield* SourceIdentity.read(owner.handle)
+      yield* SourceFormat.read(owner.handle)
       return owner
     }),
   })

@@ -175,3 +175,12 @@ test('native creation failure cannot become freshness or a fallback retained ope
   expect(fs.legacyCreates).toHaveBeenCalledTimes(1)
   expect(fs.entries.has(target)).toBe(false)
 })
+
+test('existing allocation never recreates missing storage and create never adopts retained files', async () => {
+  await expect(allocateExpoSource(paths(), 'existing')).rejects.toThrow()
+  expect(fs.legacyCreates).not.toHaveBeenCalled()
+  retained([file(source)])
+  await expect(allocateExpoSource(paths(), 'create')).rejects.toThrow()
+  expect(await allocateExpoSource(paths(), 'existing')).toEqual({ kind: 'retained' })
+  expect(fs.legacyCreates).not.toHaveBeenCalled()
+})

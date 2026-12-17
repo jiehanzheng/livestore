@@ -49,7 +49,6 @@ import {
   getPersistedId,
 } from '../web-worker/common/browser-environment.ts'
 import {
-  readPersistedStateDbFromClientSession,
   resetPersistedDataFromClientSession,
 } from '../web-worker/common/persisted-sqlite.ts'
 import {
@@ -140,19 +139,6 @@ export const makeSingleTabAdapter =
               opfsWarning,
             )
           }
-
-          // Fast-path: try to load snapshot directly from storage
-          const dataFromFile =
-            options.experimental?.disableFastPath === true || opfsWarning !== undefined
-              ? undefined
-              : yield* readPersistedStateDbFromClientSession({ storageOptions, storeId, schema, makeSqliteDb }).pipe(
-                  Effect.tapError((error) =>
-                    Effect.logDebug('[@livestore/adapter-web:single-tab] Could not read persisted state db', error, {
-                      storeId,
-                    }),
-                  ),
-                  Effect.orElseSucceed(() => undefined),
-                )
 
           const clientId = options.clientId ?? getPersistedId(`clientId:${storeId}`, 'local')
           const sessionId = options.sessionId ?? getPersistedId(`sessionId:${storeId}`, 'session')
@@ -253,7 +239,8 @@ export const makeSingleTabAdapter =
           // Get initial snapshot (either from fast-path or from worker)
           const { sqliteDb, snapshotByteLength, migrationsReport, pull } = yield* openSnapshotSession({
             expectedProjection: StateSnapshot.getProjectionIdentity(schema),
-            candidate: dataFromFile,
+            // A stock OPFS image has no live owner proof. Only the elected leader can admit a snapshot.
+            candidate: undefined,
             makeSqliteDb,
             open: (request) =>
               runInWorkerStream(
@@ -325,7 +312,6 @@ export const makeSingleTabAdapter =
                 storageOptions.requirePersistence === true || opfsWarning === undefined ? 'persisted' : 'in-memory',
             },
 
-            getSourceIncarnation: runInWorker('GetSourceIncarnation', innerWorker.GetSourceIncarnation({})),
             getSourceBackendId: runInWorker('GetSourceBackendId', innerWorker.GetSourceBackendId({})),
             getEventlogData: runInWorker('ExportEventlog', innerWorker.ExportEventlog({})).pipe(
               Effect.timeoutOrDie(10_000),

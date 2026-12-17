@@ -149,7 +149,7 @@ test.each(['missing', 'empty', 'current'])('%s opens source before derived state
     const result = await execute(base, factory)
     expect(result.dbEventlog.persistence.kind).toBe('independent')
     expect(result.dbEventlog.fresh !== undefined).toBe(kind !== 'current')
-    expect(result.initializedSource.identity.formatVersion).toBe(liveStoreStorageFormatVersion)
+    expect(result.initializedSource.formatVersion).toBe(liveStoreStorageFormatVersion)
     expect(factory.mock.calls[0][0].create).toBe(false)
     expect(factory.mock.calls[0][0].sourceCreation !== undefined).toBe(kind !== 'current')
     expect(calls[0]).toBe(current)

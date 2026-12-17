@@ -161,12 +161,6 @@ export class LeaderWorkerInnerExportEventlog extends Rpc.make('ExportEventlog', 
   error: WorkerInitializationError,
 }) {}
 
-export class LeaderWorkerInnerGetSourceIncarnation extends Rpc.make('GetSourceIncarnation', {
-  payload: {},
-  success: Schema.String,
-  error: WorkerInitializationError,
-}) {}
-
 export class LeaderWorkerInnerGetSourceBackendId extends Rpc.make('GetSourceBackendId', {
   payload: {},
   success: Schema.NullOr(Schema.String),
@@ -243,7 +237,6 @@ export class LeaderWorkerInnerRpcs extends RpcGroup.make(
   LeaderWorkerInnerStreamEvents,
   LeaderWorkerInnerExport,
   LeaderWorkerInnerExportEventlog,
-  LeaderWorkerInnerGetSourceIncarnation,
   LeaderWorkerInnerGetSourceBackendId,
   LeaderWorkerInnerGetRecreateSnapshot,
   LeaderWorkerInnerGetLeaderHead,
@@ -294,12 +287,6 @@ export class SharedWorkerOpenWriteSession extends Rpc.make('OpenWriteSession', {
   stream: true,
 }) {}
 
-export class SharedWorkerGetSourceIncarnation extends Rpc.make('GetSourceIncarnation', {
-  payload: { writeSessionId: Schema.String },
-  success: Schema.String,
-  error: WorkerInitializationError,
-}) {}
-
 export class SharedWorkerGetSourceBackendId extends Rpc.make('GetSourceBackendId', {
   payload: { writeSessionId: Schema.String },
   success: Schema.NullOr(Schema.String),
@@ -309,7 +296,6 @@ export class SharedWorkerGetSourceBackendId extends Rpc.make('GetSourceBackendId
 export class SharedWorkerRpcs extends RpcGroup.make(
   SharedWorkerUpdateMessagePort,
   SharedWorkerRetireLeaderGeneration,
-  SharedWorkerGetSourceIncarnation,
   SharedWorkerGetSourceBackendId,
 
   // Proxied requests

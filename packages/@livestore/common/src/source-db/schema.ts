@@ -7,10 +7,10 @@ import type { SourceReader, SourceTransaction } from './role.ts'
 /** SOURCE uses the existing eventlog AST; its format is not an adapter-specific schema. */
 export const sourceSchemaStatements = (): ReadonlyArray<string> =>
   eventlogSystemTables.flatMap(({ sqliteDef: { ast } }) => [
-    `CREATE TABLE "${ast.name}" (${makeColumnSpec(ast)}) STRICT`,
+    `CREATE TABLE "${ast.name}" (${makeColumnSpec(ast)}) strict`,
     ...ast.indexes.map(
       (index) =>
-        `CREATE ${index.unique === true ? 'UNIQUE ' : ''}INDEX "${index.name}" ON "${ast.name}" (${index.columns.map((column) => `"${column}"`).join(', ')})`,
+        `CREATE ${index.unique === true ? 'UNIQUE ' : ''}INDEX "${index.name}" on "${ast.name}" (${index.columns.map((column) => `"${column}"`).join(', ')})`,
     ),
   ])
 

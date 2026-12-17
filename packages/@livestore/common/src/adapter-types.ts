@@ -115,7 +115,7 @@ export type MigrationHooks = {
 }
 
 /** The event log validated by the leader for this reconstruction. */
-export type MigrationContext = Readonly<{ sourceIncarnation: string }>
+export type MigrationContext = Readonly<{ attemptId: string }>
 
 export type MigrationHook = (
   db: SqliteDb,

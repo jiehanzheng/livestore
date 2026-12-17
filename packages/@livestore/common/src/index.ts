@@ -22,7 +22,6 @@ export {
 export * as SqliteDbHelper from './sqlite-db-helper.ts'
 export * as StateSqliteDb from './StateSqliteDb.ts'
 export * as StateSnapshot from './StateSnapshot.ts'
-export * as SourceIdentity from './SourceIdentity.ts'
 export * as StateHead from './StateHead.ts'
 export * from './sync/index.ts'
 export * as SyncState from './sync/syncstate.ts'

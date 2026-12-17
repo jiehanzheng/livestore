@@ -6,14 +6,13 @@ import { MaterializeError, ProjectionMismatchError, SqliteError, type SqliteDb }
 import * as MaterializationJournal from '../MaterializationJournal.ts'
 import { EventSequenceNumber, LiveStoreEvent, SystemTables } from '../schema/mod.ts'
 import type { LiveStoreSchema } from '../schema/mod.ts'
-import * as SourceIdentity from '../source-db/identity.ts'
-import { sourceLifecycle } from '../source-db/lifecycle.ts'
+import * as SourceFormat from '../source-db/format.ts'
+import { invalidateSourceLifecycle, sourceLifecycle } from '../source-db/lifecycle.ts'
 import { SourceContext, type SourceOwner } from '../source-db/owner.ts'
 import { SourceDbError } from '../source-db/role.ts'
 import * as StateHead from '../StateHead.ts'
 import * as StateSnapshot from '../StateSnapshot.ts'
 import * as StateSqliteDb from '../StateSqliteDb.ts'
-import { prepareBindValues } from '../util.ts'
 import * as Eventlog from './eventlog.ts'
 import type { MaterializeEvent } from './types.ts'
 
@@ -91,15 +90,12 @@ export const make = ({ materializeEvent, schema }: { materializeEvent: Materiali
     const materializationJournal = yield* MaterializationJournal.MaterializationJournal
     const stateHead = yield* StateHead.StateHead
     const sourceEpoch = source.handle[sourceLifecycle].epoch
-    const sourceIdentity = yield* SourceIdentity.read(source.handle)
+    yield* SourceFormat.read(source.handle)
     const projection = StateSnapshot.getProjectionIdentity(schema)
-    const prior = StateSnapshot.readProvenance(dbState)
     if (
       source.handle[sourceLifecycle].epoch !== sourceEpoch ||
       source.handle[sourceLifecycle].phase !== 'open' ||
-      prior === undefined ||
-      prior.sourceIncarnation !== sourceIdentity.incarnation ||
-      StateSnapshot.isSameProjection(prior.projection, projection) === false ||
+      dbState.select(`SELECT id FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1`).length !== 1 ||
       EventSequenceNumber.Client.isEqual(
         StateHead.readFromDb(dbState),
         yield* Eventlog.getClientHeadFromDb(source.handle),
@@ -113,7 +109,6 @@ export const make = ({ materializeEvent, schema }: { materializeEvent: Materiali
       proofVersion: StateSnapshot.PROOF_VERSION,
       ownerId: nanoid(),
       transitionId: nanoid(),
-      sourceIncarnation: sourceIdentity.incarnation,
       projection,
     }
     // A new owner cannot inherit another process's admission/catch-up identity.
@@ -274,7 +269,6 @@ export const make = ({ materializeEvent, schema }: { materializeEvent: Materiali
         if (
           isSourceCurrent(source, fence) === false ||
           StateSnapshot.isEqual(StateSnapshot.readProvenance(dbState), fence) === false ||
-          (yield* SourceIdentity.read(source.handle)).incarnation !== fence.sourceIncarnation ||
           EventSequenceNumber.Client.isEqual(
             StateHead.readFromDb(dbState),
             yield* Eventlog.getClientHeadFromDb(source.handle),
@@ -305,7 +299,7 @@ export const make = ({ materializeEvent, schema }: { materializeEvent: Materiali
 
     const reset = Effect.gen(function* () {
       fence.failed = true
-      // Invalidate this image before the source transaction; alternate caches mismatch the rotated incarnation.
+      // Invalidate this image before reset. Other retained projections must pass replay on their next open.
       yield* executeStatement(dbState, `DELETE FROM ${SystemTables.REBUILD_META_TABLE}`)
       yield* source
         .write((transaction) =>
@@ -313,7 +307,7 @@ export const make = ({ materializeEvent, schema }: { materializeEvent: Materiali
             yield* transaction.execute(`DELETE FROM ${SystemTables.EVENTLOG_META_TABLE}`)
             yield* transaction.execute(`DELETE FROM ${SystemTables.SYNC_STATUS_TABLE}`)
             yield* transaction.execute(`INSERT INTO ${SystemTables.SYNC_STATUS_TABLE} (head) VALUES (0)`)
-            yield* SourceIdentity.rotate(transaction)
+            invalidateSourceLifecycle(transaction[sourceLifecycle])
           }),
         )
         .pipe(
@@ -360,7 +354,6 @@ type PersistenceFence = {
   proofVersion: typeof StateSnapshot.PROOF_VERSION
   ownerId: string
   transitionId: string
-  sourceIncarnation: string
   projection: StateSnapshot.ProjectionIdentity
 }
 
@@ -382,35 +375,11 @@ const withCoordinatedTransactions = <A, R>(
   const rollbackState = Effect.suspend(() =>
     stateTransactionOpen === true ? executeStatement(dbState, 'ROLLBACK').pipe(Effect.ignore) : Effect.void,
   )
-  const assertCurrent = (attemptedTransitionId?: string): void => {
-    if (isSourceCurrent(source, fence) === true) return
-    const failure = new SqliteError({ cause: 'SOURCE changed during leader persistence; reopen before publication' })
-    if (attemptedTransitionId !== undefined) {
-      try {
-        // This attempted publication cannot leave a durable proof for bytes replaced before its linearization point.
-        const statement = `DELETE FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1 AND transitionId = ?`
-        dbState.execute(statement, prepareBindValues([attemptedTransitionId], statement))
-      } catch (cleanup) {
-        throw new AggregateError(
-          [failure, cleanup],
-          'SOURCE changed and its attempted STATE proof could not be removed',
-          { cause: cleanup },
-        )
-      }
-    }
-    throw failure
+  const assertCurrent = (): void => {
+    if (!isSourceCurrent(source, fence)) throw new SqliteError({ cause: 'SOURCE changed during leader persistence' })
   }
   const requireCurrent = Effect.try({
     try: () => assertCurrent(),
-    catch: (cause) => MaterializeError.make({ cause: new SqliteError({ cause }) }),
-  })
-  const writeCompletion = Effect.try({
-    try: () => {
-      const transitionId = nanoid()
-      assertCurrent()
-      StateSnapshot.writeProvenance(dbState, { ...provenanceFor(fence), transitionId })
-      return transitionId
-    },
     catch: (cause) => MaterializeError.make({ cause: new SqliteError({ cause }) }),
   })
   const transaction = Effect.gen(function* () {
@@ -419,8 +388,6 @@ const withCoordinatedTransactions = <A, R>(
         cause: new SqliteError({ cause: 'Leader persistence is fenced until reopen' }),
       })
     }
-    // Invalidate before any transition. A crash must rebuild STATE from retained authoritative SOURCE.
-    yield* executeStatement(dbState, `DELETE FROM ${SystemTables.REBUILD_META_TABLE}`)
     const result = yield* source.write((transaction) =>
       Effect.gen(function* () {
         // Owner admission can wait behind an image replacement; validate the acquired generation before touching STATE.
@@ -438,8 +405,7 @@ const withCoordinatedTransactions = <A, R>(
     )
     // An independent SOURCE commit has now settled; native work remains inside the shared host frame.
     yield* requireCurrent
-    const transitionId = yield* writeCompletion
-    return { result, transitionId }
+    return result
   })
   return (host === undefined ? transaction : host.runTransaction(transaction)).pipe(
     Effect.mapError((error) =>
@@ -449,12 +415,13 @@ const withCoordinatedTransactions = <A, R>(
           ? MaterializeError.make({ cause: error })
           : error,
     ),
-    Effect.flatMap(({ result, transitionId }) =>
+    Effect.flatMap((result) =>
       Effect.try({
         try: () => {
           // Check and publish synchronously: an Effect scheduling boundary here could otherwise admit a replacement.
-          assertCurrent(transitionId)
-          fence.transitionId = transitionId
+          assertCurrent()
+          fence.transitionId = nanoid()
+          StateSnapshot.writeProvenance(dbState, provenanceFor(fence))
           return result
         },
         catch: (cause) => MaterializeError.make({ cause: new SqliteError({ cause }) }),

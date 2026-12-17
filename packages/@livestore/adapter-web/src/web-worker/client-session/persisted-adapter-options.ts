@@ -50,12 +50,7 @@ export type WebAdapterOptions = {
    */
   sessionId?: string
   experimental?: {
-    /**
-     * When set to `true`, the adapter will always start with a snapshot from the leader
-     * instead of trying to load a snapshot from storage.
-     *
-     * @default false
-     */
+    /** @deprecated Sessions always obtain their initial snapshot from the elected leader. */
     disableFastPath?: boolean
     /**
      * Controls whether to wait for the shared worker to be terminated when LiveStore gets shut down.

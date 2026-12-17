@@ -3,7 +3,7 @@ import type * as otel from '@opentelemetry/api'
 import { mapToAdapterError } from '@livestore/common'
 import type { BootStatus, BootWarningReason, LogConfig, SqliteDb, SyncOptions } from '@livestore/common'
 import { MaterializationJournal } from '@livestore/common'
-import { Devtools, EventlogSqliteDb, SourceIdentity, StateHead, StateSqliteDb, UnknownError } from '@livestore/common'
+import { Devtools, EventlogSqliteDb, StateHead, StateSqliteDb, UnknownError } from '@livestore/common'
 import type { DevtoolsOptions, StreamEventsOptions } from '@livestore/common/leader-thread'
 import {
   configureConnection,
@@ -54,6 +54,8 @@ import { makeDevtoolsOptions } from './devtools-options.ts'
 import { makeMessagePortRpcServerProtocol } from './message-port-rpc-protocol.ts'
 
 export type WorkerOptions = {
+  /** Supplied by the elected writer after atomically allocating or reopening the replica. */
+  sourceOpenMode?: 'create' | 'existing'
   /**
    * Optional outer RPC transport paired with the adapter's worker factory port.
    * Closing this endpoint releases SDK resources without closing the worker global,
@@ -97,7 +99,13 @@ export const makeWorkerEffect = (options: WorkerOptions) => {
     Layer.succeed(References.MaxOpsBeforeYield, 4096),
   )
 
-  return makeWorkerRunnerOuter(options).pipe(
+  // Re-running the worker effect cannot grant a second creation after an interrupted launch.
+  let mode = options.sourceOpenMode
+  return Effect.suspend(() => {
+    const sourceOpenMode = mode
+    if (mode === 'create') mode = 'existing'
+    return makeWorkerRunnerOuter({ ...options, ...(sourceOpenMode === undefined ? {} : { sourceOpenMode }) })
+  }).pipe(
     Effect.provide(
       Layer.provideMerge(
         RpcServer.layerProtocolWorkerRunner,
@@ -154,7 +162,7 @@ const makeWorkerRunnerOuter = Effect.fn('@livestore/adapter-web:worker:wrapper:I
   ).pipe(Effect.ensuring(Effect.sync(() => incomingRequestsPort.close())))
 })
 
-const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema }: WorkerOptions) =>
+const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema, sourceOpenMode }: WorkerOptions) =>
   WorkerSchema.LeaderWorkerInnerRpcs.toLayer(
     Effect.gen(function* () {
       const leaderThreadScope = yield* Scope.make()
@@ -172,7 +180,7 @@ const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema }:
           // Check OPFS availability and determine storage mode
           const opfsCheck = yield* checkOpfsAvailability
           const useOpfs = opfsCheck === undefined
-          if (useOpfs === false && storageOptions.requirePersistence === true) {
+          if (useOpfs === false && (storageOptions.requirePersistence === true || sourceOpenMode !== undefined)) {
             return yield* UnknownError.make({
               cause: 'Persistent LiveStore storage is required, but leader OPFS is unavailable',
             })
@@ -195,7 +203,7 @@ const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema }:
               ? yield* acquireSourceNamespace({ directory: opfsDirectory!, closePhysicalOwner: makeSqliteDb.close })
               : undefined
           const discovery =
-            namespace === undefined ? undefined : yield* discoverPersistedSource({ storageOptions, storeId, namespace })
+            namespace === undefined ? undefined : yield* discoverPersistedSource({ storageOptions, storeId, namespace, sourceOpenMode })
 
           let sourceOwner: SourceOwner | undefined
           const releaseSource = (database: SqliteDb) =>
@@ -232,8 +240,11 @@ const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema }:
               (database) => (isSource === true ? releaseSource(database) : closeSqliteDb(database)),
             )
 
-          // Validate authoritative source before opening any derived database.
-          const nativeSource = yield* useOpfs === true ? makeOpfsDb('eventlog') : makeInMemoryDb(true)
+          // Inventory is checked under the namespace lock before either open. OPFS assigns physical
+          // pool slots in open order, so preserve upstream's state-first pair before initializing SOURCE.
+          const [dbState, nativeSource] = useOpfs === true
+            ? yield* Effect.all([makeOpfsDb('state'), makeOpfsDb('eventlog')], { concurrency: 2 })
+            : yield* Effect.all([makeInMemoryDb(), makeInMemoryDb(true)], { concurrency: 2 })
           const creation =
             nativeSource.metadata._tag === 'opfs'
               ? nativeSource.metadata.sourceCreation
@@ -245,8 +256,6 @@ const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema }:
           const dbEventlog = yield* fromSyncSource(nativeSource, creation, namespace?.isHeld)
           sourceOwner = dbEventlog
           const initializedSource = yield* Eventlog.initializeSource(dbEventlog)
-          if (discovery?.finishInitialization !== undefined) yield* discovery.finishInitialization
-          const dbState = yield* useOpfs === true ? makeOpfsDb('state') : makeInMemoryDb()
 
           // Clean up old state database files after successful database creation
           // This prevents OPFS file pool capacity exhaustion from accumulated state db files after schema changes/migrations
@@ -370,16 +379,6 @@ const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema }:
             provideLeaderThread,
             Effect.withSpan('@livestore/adapter-web:worker:Export'),
           ),
-        GetSourceIncarnation: () =>
-          Effect.gen(function* () {
-            const stateDb = yield* StateSqliteDb.StateSqliteDb
-            if (stateDb.metadata._tag !== 'opfs') {
-              return yield* UnknownError.make({ cause: 'This leader does not expose a persisted SOURCE incarnation' })
-            }
-            const { handle } = yield* EventlogSqliteDb.EventlogSqliteDb
-            const { incarnation } = yield* SourceIdentity.read(handle)
-            return incarnation
-          }).pipe(provideLeaderThread, mapToAdapterError),
         GetSourceBackendId: () =>
           Effect.gen(function* () {
             const stateDb = yield* StateSqliteDb.StateSqliteDb

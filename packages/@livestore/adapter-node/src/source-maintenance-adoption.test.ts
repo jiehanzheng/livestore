@@ -2,7 +2,7 @@ import { expect, test } from 'vitest'
 
 import { SyncState } from '@livestore/common'
 import { LiveStoreEvent } from '@livestore/common/schema'
-import { SourceEvents, SourceIdentity } from '@livestore/common/source-db'
+import { SourceEvents, SourceFormat } from '@livestore/common/source-db'
 import { adoptSource, prepareSourceAdoption } from '@livestore/common/source-maintenance'
 import { withRetainedSource } from '@livestore/common/source-maintenance/internal'
 import { Effect, Option } from '@livestore/utils/effect'
@@ -14,7 +14,7 @@ const observe = (fixture: Parameters<Parameters<typeof withFixture>[0]>[0]) =>
     withRetainedSource(fixture.opener, binding, (source) =>
       Effect.gen(function* () {
         return {
-          identity: yield* SourceIdentity.read(source.handle),
+          identity: yield* SourceFormat.read(source.handle),
           rows: yield* SourceEvents.readPage(source.handle, { includeClientOnly: true }),
           head: yield* SourceEvents.readBackendHead(source.handle),
           backend: yield* SourceEvents.readBackendId(source.handle),
@@ -40,8 +40,7 @@ test('actual Node adoption preserves lost-ACK occurrence and client-only work, c
     const receipt = await Effect.runPromise(adoptSource(request))
     expect(receipt).toMatchObject({ outcome: 'applied', closure: 'joined-maintenance-owner', acknowledgedHead: 1 })
     const after = await observe(fixture)
-    expect(after.identity.incarnation).toBe(plan.successorIncarnation)
-    expect(after.identity.incarnation).not.toBe(before.identity.incarnation)
+    expect(after.identity).toBe(before.identity)
     expect(after.backend).toEqual(Option.some('new-backend'))
     expect(after.head).toBe(1)
     expect(after.rows.map(({ event, schemaHash }) => ({ event, schemaHash }))).toEqual(

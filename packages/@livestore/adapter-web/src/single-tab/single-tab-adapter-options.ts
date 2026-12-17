@@ -59,12 +59,7 @@ export type SingleTabAdapterOptions = {
   sessionId?: string
 
   experimental?: {
-    /**
-     * When set to `true`, the adapter will always start with a snapshot from the leader
-     * instead of trying to load a snapshot from storage.
-     *
-     * @default false
-     */
+    /** @deprecated Sessions always obtain their initial snapshot from the elected leader. */
     disableFastPath?: boolean
   }
 }

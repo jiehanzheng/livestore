@@ -15,13 +15,10 @@ import {
 import * as MaterializationJournal from '../MaterializationJournal.ts'
 import type { LiveStoreSchema } from '../schema/mod.ts'
 import { EventSequenceNumber, SystemTables } from '../schema/mod.ts'
-import { sourceLifecycle } from '../source-db/lifecycle.ts'
-import type { SourceDbError, SourceHandle } from '../source-db/role.ts'
-import * as SourceIdentity from '../SourceIdentity.ts'
+import type { SourceDbError } from '../source-db/role.ts'
+import * as SourceAdmission from '../source-db/admission.ts'
 import * as StateHead from '../StateHead.ts'
-import * as StateSnapshot from '../StateSnapshot.ts'
 import * as StateSqliteDb from '../StateSqliteDb.ts'
-import { prepareBindValues } from '../util.ts'
 import { configureConnection } from './connection.ts'
 import * as Eventlog from './eventlog.ts'
 import type { MaterializeEvent } from './types.ts'
@@ -29,24 +26,14 @@ import { STATE_REBUILD_BATCH_SIZE_DEFAULT } from './types.ts'
 
 export const hasCompletedState = (
   db: SqliteDb,
-  {
-    schema,
-    sourceIdentity,
-    sourceHead,
-  }: {
-    schema: LiveStoreSchema
-    sourceIdentity: SourceIdentity.SourceIdentity
-    sourceHead: EventSequenceNumber.Client.Composite
-  },
+  { sourceHead }: { sourceHead: EventSequenceNumber.Client.Composite },
 ): boolean => {
   try {
     const tableNames = new Set(db.select<{ name: string }>('SELECT name FROM sqlite_master').map((row) => row.name))
     if (SystemTables.stateSystemTables.every((table) => tableNames.has(table.sqliteDef.name)) === false) return false
-    const provenance = StateSnapshot.readProvenance(db)
+    // A crash between independent commits can leave a valid stock marker but a different rebase generation.
     return (
-      provenance !== undefined &&
-      provenance.sourceIncarnation === sourceIdentity.incarnation &&
-      StateSnapshot.isSameProjection(provenance.projection, StateSnapshot.getProjectionIdentity(schema)) &&
+      db.select(`SELECT id FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1`).length === 1 &&
       EventSequenceNumber.Client.isEqual(StateHead.readFromDb(db), sourceHead)
     )
   } catch {
@@ -55,47 +42,9 @@ export const hasCompletedState = (
   }
 }
 
-/** Reconstruction publishes only a source-bound projection after every hook has completed. */
-export const markStateAsCompleted = (
-  db: SqliteDb,
-  {
-    schema,
-    sourceIdentity,
-    source,
-    sourceEpoch,
-  }: {
-    schema: LiveStoreSchema
-    sourceIdentity: SourceIdentity.SourceIdentity
-    source: SourceHandle
-    sourceEpoch: number
-  },
-): Effect.Effect<void, SqliteError> =>
+export const markStateAsCompleted = (db: SqliteDb): Effect.Effect<void, SqliteError> =>
   Effect.try({
-    try: () => {
-      const current = () => source[sourceLifecycle].phase === 'open' && source[sourceLifecycle].epoch === sourceEpoch
-      const transitionId = nanoid()
-      if (current() === false) throw new Error('SOURCE changed before rebuild completion')
-      StateSnapshot.writeProvenance(db, {
-        proofVersion: StateSnapshot.PROOF_VERSION,
-        ownerId: nanoid(),
-        transitionId,
-        sourceIncarnation: sourceIdentity.incarnation,
-        projection: StateSnapshot.getProjectionIdentity(schema),
-      })
-      if (current() === false) {
-        const failure = new Error('SOURCE changed during rebuild completion')
-        try {
-          // A reentrant replacement cannot leave this attempted completion proof available to a later owner.
-          const statement = `DELETE FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1 AND transitionId = ?`
-          db.execute(statement, prepareBindValues([transitionId], statement))
-        } catch (cleanup) {
-          throw new AggregateError([failure, cleanup], 'Rebuild SOURCE changed and attempted proof cleanup failed', {
-            cause: cleanup,
-          })
-        }
-        throw failure
-      }
-    },
+    try: () => db.execute(`INSERT OR IGNORE INTO ${SystemTables.REBUILD_META_TABLE} (id) VALUES (1)`),
     catch: (cause) => new SqliteError({ cause }),
   })
 
@@ -107,7 +56,7 @@ export const recreateDb = ({
   stateRebuildBatchSize = STATE_REBUILD_BATCH_SIZE_DEFAULT,
 }: {
   schema: LiveStoreSchema
-  initializedSource: SourceIdentity.InitializedSource
+  initializedSource: SourceAdmission.InitializedSource
   bootStatusQueue: Queue.Queue<BootStatus>
   materializeEvent: MaterializeEvent
   stateRebuildBatchSize?: number
@@ -119,9 +68,8 @@ export const recreateDb = ({
   Effect.gen(function* () {
     const dbState = yield* StateSqliteDb.StateSqliteDb
     const source = yield* EventlogSqliteDb.EventlogSqliteDb
-    const sourceEpoch = source.handle[sourceLifecycle].epoch
-    const { incarnation } = yield* SourceIdentity.assertInitialized(source.handle, initializedSource)
-    const hookContext = Object.freeze({ sourceIncarnation: incarnation })
+    yield* SourceAdmission.assertInitialized(source.handle, initializedSource)
+    const hookContext = Object.freeze({ attemptId: nanoid() })
     const hooks = schema.state.sqlite.migrations.hooks
 
     yield* Effect.addFinalizer(
@@ -171,7 +119,7 @@ export const recreateDb = ({
     if (post !== undefined) {
       // The post hook observes replay before publication. Its witness must
       // still describe the initialized SOURCE that this leader holds.
-      yield* SourceIdentity.assertInitialized(source.handle, initializedSource)
+      yield* SourceAdmission.assertInitialized(source.handle, initializedSource)
       // @effect-diagnostics-next-line anyUnknownInErrorContext:off -- user hook errors are immediately normalized to LiveStore UnknownError
       yield* Effect.trySyncOrPromiseOrEffect(() => post.call(hooks, dbState, hookContext)).pipe(
         UnknownError.mapToUnknownError,
@@ -179,12 +127,9 @@ export const recreateDb = ({
     }
 
     // Keep this out of finalizers, which also run on failure and interruption.
-    yield* markStateAsCompleted(dbState, {
-      schema,
-      source: source.handle,
-      sourceEpoch,
-      sourceIdentity: yield* SourceIdentity.assertInitialized(source.handle, initializedSource),
-    })
+    yield* SourceAdmission.assertInitialized(source.handle, initializedSource)
+    yield* markStateAsCompleted(dbState)
+    yield* SourceAdmission.assertInitialized(source.handle, initializedSource)
 
     return { migrationsReport }
   }).pipe(

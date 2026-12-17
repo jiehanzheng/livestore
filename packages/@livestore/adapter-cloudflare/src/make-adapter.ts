@@ -17,7 +17,7 @@ import {
 import type { CfTypes } from '@livestore/common-cf'
 import { type DevtoolsOptions, prepareLeaderThread, streamEventsWithSyncState } from '@livestore/common/leader-thread'
 import { getStateDbBaseName } from '@livestore/common/schema'
-import { initializeSource, makeHostedSource, SourceIdentity, type SourceOwner } from '@livestore/common/source-db'
+import { initializeSource, makeHostedSource, type SourceOwner } from '@livestore/common/source-db'
 import { LiveStoreEvent } from '@livestore/livestore'
 import { CF_SQL_VFS_REQUIRED_PRAGMAS, sqliteDbFactory } from '@livestore/sqlite-wasm/cf'
 import { loadSqlite3Wasm } from '@livestore/sqlite-wasm/load-wasm'
@@ -220,7 +220,6 @@ const resetDurableObjectPersistence = ({
         yield* transaction.execute('DELETE FROM eventlog')
         yield* transaction.execute('DELETE FROM __livestore_sync_status')
         yield* transaction.execute('INSERT INTO __livestore_sync_status (head) VALUES (0)')
-        yield* SourceIdentity.rotate(transaction)
       }),
     )
     .pipe(Effect.withSpan('@livestore/adapter-cloudflare:resetPersistence', { attributes: { storeId } }))

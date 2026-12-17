@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
@@ -7,6 +8,7 @@ import { Events, makeSchema, State } from '@livestore/common/schema'
 import {
   deriveSourceEventDefinitions,
   inspectSourceCapture,
+  inspectLegacySourceCapture,
   type CaptureArchive,
   type CaptureChunk,
 } from '@livestore/common/source-maintenance'
@@ -153,4 +155,30 @@ test('compiled producer definitions use per-event materializer hash and do not a
       ])
     const currentCapture = await Effect.runPromise(inspectSourceCapture(await fixture.capture()))
     expect((await Effect.runPromise(currentCapture.readCanonicalPrefix(actual))).through).toBe(1)
+  }))
+
+test('a verified v1 archive remains inspectable offline but cannot enter the current reader', async () =>
+  withFixture(async (fixture) => {
+    const capture = await fixture.capture()
+    const { header, snapshot, coverage, chunks, bytes } = capture.receipt
+    const { formatVersion: _priorVersion, ...fields } = snapshot
+    const { formatVersion: _version, ...metadata } = header
+    const sourceIdentity = { formatVersion: 7, incarnation: 'prior-owner' }
+    const prior = {
+      ...capture.receipt,
+      header: { ...metadata, contract: 'livestore-source-recovery-v1', sourceIdentity },
+      snapshot: { ...fields, sourceIdentity },
+    }
+    const canonical = JSON.stringify(
+      ['source-recovery-capture', 1, prior.header, prior.snapshot, coverage, chunks, bytes],
+      (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value,
+    )
+    const receipt = { ...prior, captureDigest: createHash('sha256').update(canonical).digest('hex') }
+    const legacy = { ...capture, receipt }
+    const inspected = await Effect.runPromise(inspectLegacySourceCapture(legacy))
+    expect(inspected.receipt).toEqual(receipt)
+    expect(await collect(inspected.rows)).toHaveLength(snapshot.rows)
+    expect((await Effect.runPromiseExit(inspectSourceCapture(legacy)))._tag).toBe('Failure')
+    expect((await Effect.runPromiseExit(inspectLegacySourceCapture({ ...legacy, receipt: prior })))._tag).toBe('Failure')
   }))

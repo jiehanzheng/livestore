@@ -1,7 +1,6 @@
 import { Effect, Exit } from '@livestore/utils/effect'
 
 import { encodedSyncMetadataNone } from '../schema/state/sqlite/system-tables/eventlog-tables.ts'
-import * as Identity from '../source-db/identity.ts'
 import { decodeStoredEventRows, type StoredEvent } from '../source-db/rows.ts'
 import { admitAdoption, classifyAdoption } from './adoption-state.ts'
 import { verifyDefinitions } from './definitions.ts'
@@ -12,7 +11,7 @@ import { scanSource } from './scan.ts'
 import { assertPositionPreserving, verifyTarget } from './target.ts'
 import { SourceMaintenanceError, type AdoptRequest, type ClosedAdoptionReceipt } from './types.ts'
 
-/** One SOURCE transaction adopts the pin/incarnation; durable application intent is managed by its real owner. */
+/** One SOURCE transaction adopts the backend pin; durable application intent is managed by its real owner. */
 export const adoptSource = (request: AdoptRequest): Effect.Effect<ClosedAdoptionReceipt, SourceMaintenanceError> =>
   Effect.gen(function* () {
     const { plan, intent } = yield* admitAdoption(request)
@@ -81,7 +80,6 @@ export const adoptSource = (request: AdoptRequest): Effect.Effect<ClosedAdoption
                 commitStatus = 'unknown'
                 yield* tx.execute('UPDATE eventlog SET syncMetadataJson = ?', [encodedSyncMetadataNone()])
                 yield* tx.execute('UPDATE __livestore_sync_status SET backendId = ?', [plan.targetBackendId])
-                yield* Identity.rotate(tx, plan.successorIncarnation)
                 const after = yield* scanSource(tx, plan.limits)
                 if (
                   (yield* snapshotDigest(after.snapshot)) !== plan.postimageDigest ||
@@ -112,13 +110,11 @@ export const adoptSource = (request: AdoptRequest): Effect.Effect<ClosedAdoption
     if (Exit.isFailure(result) === true)
       return yield* Effect.fail(new SourceMaintenanceError('adoption-unclosed', result.cause, commitStatus, closure))
     return {
-      contract: 'livestore-source-adoption-receipt-v1',
+      contract: 'livestore-source-adoption-receipt-v2',
       operationId: plan.binding.operationId,
       payloadDigest: intent.payloadDigest,
       planDigest,
       outcome: result.value.outcome,
-      sourceIdentityBefore: plan.expected.sourceIdentity,
-      sourceIdentityAfter: result.value.snapshot.sourceIdentity,
       backendId: plan.targetBackendId,
       acknowledgedHead: plan.expected.acknowledgedHead,
       rowDigest: result.value.snapshot.rowDigest,

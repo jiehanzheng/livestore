@@ -1,7 +1,7 @@
 import { Effect } from '@livestore/utils/effect'
 
 import { encodedSyncMetadataNone } from '../schema/state/sqlite/system-tables/eventlog-tables.ts'
-import * as Identity from '../source-db/identity.ts'
+import * as Format from '../source-db/format.ts'
 import type { SourceTransaction } from '../source-db/role.ts'
 import { decodeStoredEvents } from '../source-db/rows.ts'
 import { digest, encode } from './codec.ts'
@@ -48,7 +48,7 @@ export const validateRow = (input: unknown): input is SourceRecoveryRow => {
 
 export const readSourceMetadata = (tx: SourceTransaction) =>
   Effect.gen(function* () {
-    const sourceIdentity = yield* Identity.read(tx)
+    const formatVersion = yield* Format.read(tx)
     const status = yield* tx.select<{ head: unknown; backendId: unknown }>(
       'SELECT head, backendId FROM __livestore_sync_status',
     )
@@ -65,7 +65,7 @@ export const readSourceMetadata = (tx: SourceTransaction) =>
       )
     }
     const schema = yield* tx.select<{ type: string; name: string; tbl_name: string; sql: string | null }>(
-      `SELECT type, name, tbl_name, sql FROM sqlite_master WHERE tbl_name IN ('eventlog','__livestore_sync_status','__livestore_source_identity') AND type IN ('table','index') ORDER BY type, name`,
+      `SELECT type, name, tbl_name, sql FROM sqlite_master WHERE tbl_name IN ('eventlog','__livestore_sync_status') AND type IN ('table','index') ORDER BY type, name`,
     )
     const schemaDigest = yield* digest([
       'source-recovery-schema',
@@ -73,7 +73,7 @@ export const readSourceMetadata = (tx: SourceTransaction) =>
       schema.map((entry) => [entry.type, entry.name, entry.tbl_name, entry.sql]),
     ])
     return {
-      sourceIdentity,
+      formatVersion,
       acknowledgedHead: row.head as number,
       backendId: row.backendId as string | null,
       schemaDigest,
@@ -143,7 +143,7 @@ export const scanSource = (tx: SourceTransaction, limits: CaptureLimits, onPage?
       if (page.length === 0) break
       if (rows + page.length > limits.maxRows) return yield* Effect.fail(fail('row-limit', 'SOURCE row limit exceeded'))
       for (const row of page) {
-        if (validateRow(row) === false) return yield* Effect.fail(fail('invalid-row', 'Invalid raw format-7 row'))
+        if (validateRow(row) === false) return yield* Effect.fail(fail('invalid-row', 'Invalid raw stock row'))
         if (after !== undefined) {
           const a = position(after),
             b = position(row)

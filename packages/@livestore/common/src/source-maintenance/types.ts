@@ -1,7 +1,6 @@
 import type { Effect, Schema, Stream } from '@livestore/utils/effect'
 
 import type * as GlobalEvent from '../schema/LiveStoreEvent/global.ts'
-import type { SourceIdentity } from '../SourceIdentity.ts'
 
 const openerBrand: unique symbol = Symbol('RetainedSourceMaintenanceOpener')
 /** Minted by a retained-only platform seam, not a caller's ownership/closed boolean. */
@@ -31,7 +30,7 @@ export interface DurableIntent {
   readonly payloadDigest: string
   readonly planDigest: string
 }
-/** Raw format-7 evidence: JSON text and every retained generation are preserved verbatim. */
+/** Raw stock evidence: JSON text and every retained generation are preserved verbatim. */
 export interface SourceRecoveryRow {
   readonly seqNumGlobal: number
   readonly seqNumClient: number
@@ -48,7 +47,7 @@ export interface SourceRecoveryRow {
 }
 /** Compact commitment, suitable for the existing bounded opaque installation-operation payload. */
 export interface SourceSnapshot {
-  readonly sourceIdentity: SourceIdentity
+  readonly formatVersion: number
   readonly backendId: string | null
   readonly acknowledgedHead: number
   readonly rows: number
@@ -72,9 +71,9 @@ export interface CaptureLimits {
   readonly pageSize: number
 }
 export interface CaptureHeader {
-  readonly contract: 'livestore-source-recovery-v1'
+  readonly contract: 'livestore-source-recovery-v2'
   readonly binding: ApplicationBinding
-  readonly sourceIdentity: SourceIdentity
+  readonly formatVersion: number
   readonly backendId: string | null
   readonly acknowledgedHead: number
   readonly schemaDigest: string
@@ -131,7 +130,7 @@ export interface TargetVerification {
   readonly intentPayloadDigest: string | null
 }
 export interface RecoveryAdoptionPlan {
-  readonly contract: 'livestore-source-adoption-v1'
+  readonly contract: 'livestore-source-adoption-v2'
   readonly binding: ApplicationBinding
   readonly captureDigest: string
   readonly expected: SourceSnapshot
@@ -140,7 +139,6 @@ export interface RecoveryAdoptionPlan {
   readonly targetHead: number
   readonly targetPrefixDigest: string
   readonly targetWitnessDigest: string
-  readonly successorIncarnation: string
   readonly postimageDigest: string
   readonly eventDefinitionsDigest: string
   readonly policy: 'position-preserving-preserve-residual'
@@ -178,13 +176,11 @@ export interface ClosedSourceAdoptionInspection {
   readonly closure: 'joined-maintenance-owner'
 }
 export interface ClosedAdoptionReceipt {
-  readonly contract: 'livestore-source-adoption-receipt-v1'
+  readonly contract: 'livestore-source-adoption-receipt-v2'
   readonly operationId: string
   readonly payloadDigest: string
   readonly planDigest: string
   readonly outcome: 'applied' | 'already-applied'
-  readonly sourceIdentityBefore: SourceIdentity
-  readonly sourceIdentityAfter: SourceIdentity
   readonly backendId: string
   readonly acknowledgedHead: number
   readonly rowDigest: string

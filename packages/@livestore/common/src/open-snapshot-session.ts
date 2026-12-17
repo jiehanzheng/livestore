@@ -61,6 +61,7 @@ export const openSnapshotSession: (options: Options) => Effect.Effect<
     if (candidate === undefined) return yield* Effect.die('Leader accepted a missing snapshot')
     snapshotByteLength = candidate.snapshotByteLength
   }
+  StateSnapshot.writeProvenance(sqliteDb, admission.provenance)
   const pull = Stream.fromQueue(frames).pipe(
     Stream.orDie,
     Stream.map((frame) => {

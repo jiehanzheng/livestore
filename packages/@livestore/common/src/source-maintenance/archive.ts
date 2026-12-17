@@ -5,7 +5,7 @@ import { decodeStoredEventRows, type StoredEvent } from '../source-db/rows.ts'
 import { liveStoreStorageFormatVersion } from '../version.ts'
 import { digest, encode, equal, ownJson, parseJson } from './codec.ts'
 import { makeCoverage } from './coverage.ts'
-import { captureChunkInputCodec, captureReceiptCodec } from './model-codecs.ts'
+import { captureChunkInputCodec, captureReceiptCodec, legacyReceiptCodec } from './model-codecs.ts'
 import { rawEventTuple, rowTuple, validateRow } from './scan.ts'
 import { SourceMaintenanceError, type SourceCaptureInput, type SourceRecoveryRow } from './types.ts'
 const fail = (code: string, cause: unknown) => new SourceMaintenanceError(code, cause)
@@ -21,10 +21,26 @@ export const readCaptureArchive = (archive: SourceCaptureInput) =>
     const receipt = yield* Schema.decodeUnknownEffect(captureReceiptCodec)(rawReceipt).pipe(
       Effect.mapError((cause) => fail('archive-contract', cause)),
     )
+    return yield* verifyArchive(archive, receipt)
+  })
+
+export const readLegacyArchive = (archive: SourceCaptureInput) =>
+  Effect.gen(function* () {
+    const raw = yield* Effect.try({ try: () => ownJson(archive.receipt), catch: (cause) => fail('archive-json', cause) })
+    const receipt = yield* Schema.decodeUnknownEffect(legacyReceiptCodec)(raw, { onExcessProperty: 'error' }).pipe(
+      Effect.mapError((cause) => fail('archive-contract', cause)),
+    )
+    if (!receipt.header.sourceIdentity.incarnation.trim() || !equal(receipt.header.sourceIdentity, receipt.snapshot.sourceIdentity))
+      return yield* Effect.fail(fail('archive-metadata', 'Legacy identity mismatch'))
+    return yield* verifyArchive(archive, receipt)
+  })
+
+const verifyArchive = <R extends typeof captureReceiptCodec.Type | typeof legacyReceiptCodec.Type>(
+  archive: SourceCaptureInput, receipt: R,
+) => Effect.gen(function* () {
     const limits = receipt.header.limits
     if (
       receipt.closure !== 'joined-maintenance-owner' ||
-      receipt.header.contract !== 'livestore-source-recovery-v1' ||
       [limits.maxRows, limits.maxBytes, limits.maxRowBytes, limits.pageSize].every(
         (n) => Number.isSafeInteger(n) && n > 0,
       ) === false
@@ -32,9 +48,7 @@ export const readCaptureArchive = (archive: SourceCaptureInput) =>
       return yield* Effect.fail(fail('archive-contract', 'Invalid capture contract or limits'))
     const snapshot = receipt.snapshot
     if (
-      snapshot.sourceIdentity.formatVersion !== liveStoreStorageFormatVersion ||
-      typeof snapshot.sourceIdentity.incarnation !== 'string' ||
-      snapshot.sourceIdentity.incarnation.trim().length === 0 ||
+      ("formatVersion" in snapshot ? snapshot.formatVersion !== liveStoreStorageFormatVersion : snapshot.sourceIdentity.formatVersion !== 7) ||
       Number.isSafeInteger(snapshot.acknowledgedHead) === false ||
       snapshot.acknowledgedHead < 0 ||
       (snapshot.backendId !== null &&
@@ -116,10 +130,10 @@ export const readCaptureArchive = (archive: SourceCaptureInput) =>
     )
     const actual = { ...receipt.snapshot, rows: rows.length, rowDigest, eventDigest, clearedMetadataRowDigest }
     const prefix = yield* coverage.finish()
-    const { sourceIdentity, backendId, acknowledgedHead, schemaDigest } = actual
-    const metadata = { sourceIdentity, backendId, acknowledgedHead, schemaDigest }
+    const { backendId, acknowledgedHead, schemaDigest } = actual
+    const metadata = { formatVersion: ("formatVersion" in actual ? actual : actual.sourceIdentity).formatVersion, backendId, acknowledgedHead, schemaDigest }
     const headerMetadata = {
-      sourceIdentity: receipt.header.sourceIdentity,
+      formatVersion: ("formatVersion" in receipt.header ? receipt.header : receipt.header.sourceIdentity).formatVersion,
       backendId: receipt.header.backendId,
       acknowledgedHead: receipt.header.acknowledgedHead,
       schemaDigest: receipt.header.schemaDigest,

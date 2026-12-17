@@ -9,7 +9,7 @@ import { SourceMaintenanceError, type RecoveryAdoptionPlan } from './types.ts'
 
 // Keep runtime restoration and the public structural type aligned; applications own only their outer envelope.
 const planCodec: Schema.Codec<RecoveryAdoptionPlan> = Schema.Struct({
-  contract: Schema.Literal('livestore-source-adoption-v1'),
+  contract: Schema.Literal('livestore-source-adoption-v2'),
   binding: applicationBindingCodec,
   captureDigest: Schema.String,
   expected: sourceSnapshotCodec,
@@ -18,7 +18,6 @@ const planCodec: Schema.Codec<RecoveryAdoptionPlan> = Schema.Struct({
   targetHead: Schema.Finite,
   targetPrefixDigest: Schema.String,
   targetWitnessDigest: Schema.String,
-  successorIncarnation: Schema.String,
   postimageDigest: Schema.String,
   eventDefinitionsDigest: Schema.String,
   policy: Schema.Literal('position-preserving-preserve-residual'),
@@ -32,7 +31,7 @@ export const decodeSourceAdoptionPlan = (input: unknown): Effect.Effect<Recovery
     const owned = yield* Effect.try({ try: () => ownJson(input), catch: (cause) => fail('plan-json', cause) })
     if (new TextEncoder().encode(encode(owned)).length > 1024 * 1024)
       return yield* Effect.fail(fail('plan-limit', 'Persisted SDK plan exceeds bounded JSON budget'))
-    const plan = yield* Schema.decodeUnknownEffect(planCodec)(owned).pipe(
+    const plan = yield* Schema.decodeUnknownEffect(planCodec)(owned, { onExcessProperty: 'error' }).pipe(
       Effect.mapError((cause) => fail('plan-codec', cause)),
     )
     yield* Effect.try({ try: () => boundedBinding(plan.binding), catch: (cause) => fail('plan-binding', cause) })
@@ -43,10 +42,7 @@ export const decodeSourceAdoptionPlan = (input: unknown): Effect.Effect<Recovery
       plan.expected.rows > plan.limits.maxRows ||
       plan.targetHead > plan.limits.maxRows ||
       plan.targetHead < plan.expected.acknowledgedHead ||
-      plan.expected.sourceIdentity.formatVersion !== liveStoreStorageFormatVersion ||
-      plan.expected.sourceIdentity.incarnation.trim().length === 0 ||
-      plan.successorIncarnation.trim().length === 0 ||
-      plan.successorIncarnation === plan.expected.sourceIdentity.incarnation ||
+      plan.expected.formatVersion !== liveStoreStorageFormatVersion ||
       plan.targetBackendId.trim().length === 0 ||
       plan.targetBackendId === plan.expected.backendId ||
       (plan.expected.backendId !== null && plan.expected.backendId.trim().length === 0)

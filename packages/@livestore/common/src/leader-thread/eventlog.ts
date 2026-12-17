@@ -12,7 +12,7 @@ import { STREAM_EVENTS_BATCH_SIZE_DEFAULT } from './types.ts'
 
 /** Legacy entry-point name, with the same owner admission and no discovery-boolean authority. */
 export const initEventlogDb = (owner: SourceOwner) =>
-  Admission.initializeSource(owner).pipe(Effect.map((proof) => proof.identity))
+  Admission.initializeSource(owner).pipe(Effect.map((proof) => proof.formatVersion))
 export const initializeSource = Admission.initializeSource
 
 export const getEventsSince = ({

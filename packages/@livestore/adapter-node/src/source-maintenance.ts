@@ -1,5 +1,5 @@
 import { configureConnection } from '@livestore/common/leader-thread'
-import { fromSyncSource, SourceIdentity } from '@livestore/common/source-db'
+import { fromSyncSource, SourceFormat } from '@livestore/common/source-db'
 import {
   SourceMaintenanceError,
   type ApplicationBinding,
@@ -44,7 +44,7 @@ export const makeNodeSourceMaintenanceOpener = ({
         (owner) => owner.close.pipe(Effect.orDie),
       )
       // Retained validation is read only; an empty or incompatible file never receives a creation permit.
-      yield* SourceIdentity.read(source.handle)
+      yield* SourceFormat.read(source.handle)
       return source
     }),
   })

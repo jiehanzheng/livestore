@@ -1,7 +1,7 @@
 import { Effect, Stream } from '@livestore/utils/effect'
 
 import * as Client from '../schema/LiveStoreEvent/client.ts'
-import { readCaptureArchive } from './archive.ts'
+import { readCaptureArchive, readLegacyArchive } from './archive.ts'
 import { digest, ownJson } from './codec.ts'
 import { verifyDefinitions } from './definitions.ts'
 import { noSourceOpen } from './no-source-open.ts'
@@ -56,3 +56,13 @@ export const inspectSourceCapture = (
         }).pipe(noSourceOpen),
     }
   }).pipe(noSourceOpen)
+
+/** Historical inspection returns the original verified receipt and rows, never a current adoption plan. */
+export const inspectLegacySourceCapture = (capture: SourceCaptureInput) =>
+  readLegacyArchive(capture).pipe(
+    Effect.map(({ receipt, rows }) => ({
+      receipt: ownJson(receipt),
+      rows: Stream.fromIterable(rows).pipe(Stream.map(ownJson)),
+    })),
+    noSourceOpen,
+  )

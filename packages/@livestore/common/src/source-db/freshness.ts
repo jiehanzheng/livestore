@@ -14,7 +14,6 @@ export interface OwnedCreationBoundary {
     | 'exclusive-indexed-db-creation'
     | 'exclusive-node-file-creation'
     | 'exclusive-opfs-source-association'
-    | 'exclusive-opfs-source-recovery'
     | 'exclusive-expo-source-namespace'
     | 'exclusive-native-source-namespace'
   readonly isHeld: () => boolean

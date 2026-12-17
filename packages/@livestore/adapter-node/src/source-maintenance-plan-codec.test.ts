@@ -71,7 +71,10 @@ test('decoder rejects malformed structural fields and unsupported contract', asy
       [],
       'plan',
       {},
-      { ...plan, contract: 'livestore-source-adoption-v2' },
+      { ...plan, expected: { ...plan.expected, sourceIdentity: { incarnation: '' } } },
+      { ...plan, contract: 'livestore-source-adoption-v1' },
+      { ...plan, successorIncarnation: ' ' },
+      { ...plan, contract: 'livestore-source-adoption-v3' },
       { ...plan, policy: 'discard-residual' },
       { ...plan, binding: { operationId: 17, context: null } },
       { ...plan, expected: { ...plan.expected, rows: '3' } },
@@ -86,11 +89,8 @@ test('decoder rejects invalid source identity, head, backend and bounded limits 
     const variants: unknown[] = [
       {
         ...plan,
-        expected: { ...plan.expected, sourceIdentity: { ...plan.expected.sourceIdentity, formatVersion: -1 } },
+        expected: { ...plan.expected, formatVersion: -1 },
       },
-      { ...plan, expected: { ...plan.expected, sourceIdentity: { ...plan.expected.sourceIdentity, incarnation: '' } } },
-      { ...plan, successorIncarnation: plan.expected.sourceIdentity.incarnation },
-      { ...plan, successorIncarnation: ' ' },
       { ...plan, targetBackendId: plan.expected.backendId },
       { ...plan, targetBackendId: '' },
       { ...plan, targetHead: -1 },
@@ -117,12 +117,12 @@ test('decoder rejects commitment tampering and oversized JSON and owns nested fr
     const input = {
       ...plan,
       binding: { ...plan.binding },
-      expected: { ...plan.expected, sourceIdentity: { ...plan.expected.sourceIdentity } },
+      expected: { ...plan.expected },
       limits: { ...plan.limits },
     }
     const restored = await Effect.runPromise(decodeSourceAdoptionPlan(input))
     input.binding.operationId = 'changed-after-decode'
-    input.expected.sourceIdentity.incarnation = 'changed-after-decode'
+    input.expected.formatVersion = -1
     input.limits.maxRows = 1
     expect(restored).toEqual(plan)
     for (const value of [
@@ -130,9 +130,8 @@ test('decoder rejects commitment tampering and oversized JSON and owns nested fr
       restored.binding,
       restored.binding.context,
       restored.expected,
-      restored.expected.sourceIdentity,
       restored.limits,
     ])
       expect(Object.isFrozen(value)).toBe(true)
-    expect(Reflect.set(restored.expected.sourceIdentity, 'incarnation', 'mutated')).toBe(false)
+    expect(Reflect.set(restored.expected, 'formatVersion', -1)).toBe(false)
   }))

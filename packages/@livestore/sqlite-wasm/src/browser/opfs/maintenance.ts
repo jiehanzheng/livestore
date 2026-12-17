@@ -1,4 +1,4 @@
-import { fromSyncSource, SourceIdentity } from '@livestore/common/source-db'
+import { fromSyncSource, SourceFormat } from '@livestore/common/source-db'
 import {
   SourceMaintenanceError,
   type ApplicationBinding,
@@ -75,7 +75,7 @@ export const makeOpfsSourceMaintenanceOpener = ({
         }),
         (owner) => owner.close.pipe(Effect.orDie),
       )
-      yield* SourceIdentity.read(source.handle)
+      yield* SourceFormat.read(source.handle)
       return source
     }).pipe(
       Effect.provideService(Opfs.Opfs, opfs),

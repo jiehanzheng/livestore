@@ -33,11 +33,11 @@ import {
 import type { MigrationsReport } from '../defs.ts'
 import type * as Devtools from '../devtools/mod.ts'
 import * as EventlogSqliteDb from '../EventlogSqliteDb.ts'
-import type * as MaterializationJournal from '../MaterializationJournal.ts'
+import * as MaterializationJournal from '../MaterializationJournal.ts'
 import type { LiveStoreSchema } from '../schema/mod.ts'
 import { EventSequenceNumber, LiveStoreEvent, SystemTables } from '../schema/mod.ts'
-import * as SourceIdentity from '../SourceIdentity.ts'
-import type * as StateHead from '../StateHead.ts'
+import * as SourceAdmission from '../source-db/admission.ts'
+import * as StateHead from '../StateHead.ts'
 import * as StateSqliteDb from '../StateSqliteDb.ts'
 import type { SyncBackend, SyncOptions } from '../sync/sync.ts'
 import { SyncState } from '../sync/syncstate.ts'
@@ -49,6 +49,7 @@ import { bootDevtools } from './leader-worker-devtools.ts'
 import * as LeaderPersistence from './LeaderPersistence.ts'
 import * as LeaderSyncProcessor from './LeaderSyncProcessor.ts'
 import { makeMaterializeEvent } from './materialize-event.ts'
+import { sameProjectionRows } from './projection-rows.ts'
 import { hasCompletedState, recreateDb } from './recreate-db.ts'
 import type { ShutdownChannel } from './shutdown-channel.ts'
 import type {
@@ -99,12 +100,32 @@ const prepareLeaderThreadBoot = (
 
     const dbEventlogMissing = !(yield* hasEventlogTables(dbEventlog.handle))
 
-    const sourceIdentity = yield* SourceIdentity.assertInitialized(dbEventlog.handle, initializedSource)
-    const stateNeedsRebuild = !hasCompletedState(dbState, {
-      schema,
-      sourceIdentity,
+    yield* SourceAdmission.assertInitialized(dbEventlog.handle, initializedSource)
+    let stateNeedsRebuild = !hasCompletedState(dbState, {
       sourceHead: yield* Eventlog.getClientHeadFromDb(dbEventlog.handle),
     })
+
+    // A confirmed event can change rollback records without moving the head. A new materializer
+    // can also produce different rows under the same SQL schema. Neither leaves a revision in stock files.
+    if (!stateNeedsRebuild) {
+      stateNeedsRebuild = yield* Effect.acquireUseRelease(
+        makeSqliteDb({ _tag: 'in-memory' }),
+        (scratch) => Effect.gen(function* () {
+          const materializeEvent = yield* makeMaterializeEvent({ schema })
+          yield* recreateDb({
+            initializedSource, schema, materializeEvent, bootStatusQueue,
+            ...omitUndefineds({ stateRebuildBatchSize: params?.stateRebuildBatchSize }),
+          })
+          return !sameProjectionRows(dbState, scratch, schema)
+        }).pipe(
+          // The enclosing layer memoizes the live services. Never send validation writes to that database.
+          Effect.provideServiceEffect(StateHead.StateHead, StateHead.make),
+          Effect.provideServiceEffect(MaterializationJournal.MaterializationJournal, MaterializationJournal.make),
+          Effect.provide(StateSqliteDb.layer(scratch)),
+        ),
+        (scratch) => Effect.sync(() => scratch.close()),
+      )
+    }
 
     if (stateNeedsRebuild === true) {
       // Import also clears hook-created objects while preserving the open connection.
@@ -218,7 +239,7 @@ const prepareLeaderThreadBoot = (
     // @ts-expect-error For debugging purposes
     globalThis.__leaderThreadCtx = ctx
 
-    yield* SourceIdentity.assertInitialized(dbEventlog.handle, initializedSource)
+    yield* SourceAdmission.assertInitialized(dbEventlog.handle, initializedSource)
     const layer = Layer.succeed(LeaderThreadCtx, LeaderThreadCtx.of(ctx))
 
     const boot = bootLeaderThread({

@@ -21,7 +21,7 @@ export const captureSource = (request: CaptureRequest): Effect.Effect<ClosedCapt
           Effect.gen(function* () {
             const metadata = yield* readSourceMetadata(tx)
             const header: CaptureHeader = ownJson({
-              contract: 'livestore-source-recovery-v1',
+              contract: 'livestore-source-recovery-v2',
               binding,
               ...metadata,
               limits,
@@ -32,7 +32,7 @@ export const captureSource = (request: CaptureRequest): Effect.Effect<ClosedCapt
               request.sink.chunk({ index, rows, bytes, digest: chunkDigest }),
             )
             const actualMetadata = {
-              sourceIdentity: scan.snapshot.sourceIdentity,
+              formatVersion: scan.snapshot.formatVersion,
               backendId: scan.snapshot.backendId,
               acknowledgedHead: scan.snapshot.acknowledgedHead,
               schemaDigest: scan.snapshot.schemaDigest,

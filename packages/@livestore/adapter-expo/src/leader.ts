@@ -2,34 +2,32 @@ import {
   ClientSessionLeaderThreadProxy,
   EventlogSqliteDb,
   MaterializationJournal,
-  SourceIdentity,
   StateSnapshot,
   toAdapterError,
   openSnapshotSession,
   StateHead,
   StateSqliteDb,
   type AdapterArgs,
-  type SyncOptions,
 } from '@livestore/common'
 import { LeaderThreadCtx, makeLeaderThreadLayer, streamEventsWithSyncState } from '@livestore/common/leader-thread'
 import { fromSyncSource, initializeSource, SourceEvents } from '@livestore/common/source-db'
 import { Effect, Exit, FetchHttpClient, Fiber, Layer, Option, Queue, Stream } from '@livestore/utils/effect'
 
-import { expoPersistencePaths, type ExpoStorage } from './paths.ts'
+import { expoPersistencePaths } from './paths.ts'
 import { createExpoShutdownChannel } from './shutdown.ts'
 import { allocateExpoSource } from './source-layout.ts'
 import type { createSqliteFactory } from './sqlite.ts'
 
-type Options = { clientId: string; storage?: ExpoStorage; sync?: SyncOptions }
+import type { ExpoAdapterOptions } from './index.ts'
 
 export const createExpoLeader = function (
   args: AdapterArgs,
-  options: Options,
+  options: ExpoAdapterOptions,
   makeSqliteDb: ReturnType<typeof createSqliteFactory>['makeSqliteDb'],
 ) {
   return Effect.gen(function* () {
     const paths = expoPersistencePaths(args.storeId, args.schema, options.storage)
-    const allocation = yield* Effect.tryPromise({ try: () => allocateExpoSource(paths), catch: toAdapterError })
+    const allocation = yield* Effect.tryPromise({ try: () => allocateExpoSource(paths, options.sourceOpenMode), catch: toAdapterError })
     const dbEventlog = yield* Effect.acquireRelease(
       Effect.gen(function* () {
         const native = yield* makeSqliteDb({
@@ -117,10 +115,6 @@ export const createExpoLeader = function (
         },
         initialState: { leaderHead, migrationsReport, storageMode: 'persisted' },
         export: exportSnapshot,
-        getSourceIncarnation: SourceIdentity.read(dbEventlog.handle).pipe(
-          Effect.map(({ incarnation }) => incarnation),
-          Effect.mapError(toAdapterError),
-        ),
         getSourceBackendId: SourceEvents.readBackendId(dbEventlog.handle).pipe(
           Effect.map(Option.getOrNull),
           Effect.mapError(toAdapterError),

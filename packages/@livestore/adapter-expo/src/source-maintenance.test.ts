@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from 'vitest'
 
-import { SourceIdentity } from '@livestore/common/source-db'
+import { SourceFormat } from '@livestore/common/source-db'
 import { type ApplicationBinding, type SourceMaintenanceLocationOwner } from '@livestore/common/source-maintenance'
 import { withRetainedSource } from '@livestore/common/source-maintenance/internal'
 import { Effect } from '@livestore/utils/effect'
@@ -9,7 +9,7 @@ import type * as ResourceModule from './resources.ts'
 import { fakeDatabase, fakeStatement } from './sqlite-test-support.ts'
 
 const state = vi.hoisted(() => ({
-  entries: ['livestore-eventlog@7.db'],
+  entries: ['livestore-eventlog@6.db'],
   held: false,
   events: [] as string[],
   open: vi.fn(),
@@ -82,7 +82,7 @@ const locationOwner: SourceMaintenanceLocationOwner = {
 }
 const opener = () => makeExpoSourceMaintenanceOpener({ binding, locationOwner, directory: 'file:///retained' })
 beforeEach(() => {
-  state.entries = ['livestore-eventlog@7.db']
+  state.entries = ['livestore-eventlog@6.db']
   state.held = false
   state.events = []
   state.failClose = false
@@ -103,10 +103,10 @@ beforeEach(() => {
       statement.result.getAllSync.mockImplementation(() => {
         if (sql?.includes('sqlite_master') === true)
           return state.valid === true
-            ? ['eventlog', '__livestore_sync_status', '__livestore_source_identity'].map((name) => ({ name }))
+            ? ['eventlog', '__livestore_sync_status'].map((name) => ({ name }))
             : []
-        if (sql?.includes('__livestore_source_identity') === true)
-          return [{ id: 1, formatVersion: 7, incarnation: 'retained-incarnation' }]
+        if (sql?.includes('__livestore_sync_status') === true)
+          return [{ head: 0, backendId: null }]
         return []
       })
       return statement
@@ -119,18 +119,18 @@ test('same native factory validates existing SOURCE and joins exclusive close pl
   const identity = await Effect.runPromise(
     withRetainedSource(opener(), binding, (source) => {
       expect(source.fresh).toBeUndefined()
-      return SourceIdentity.read(source.handle)
+      return SourceFormat.read(source.handle)
     }),
   )
-  expect(identity).toEqual({ formatVersion: 7, incarnation: 'retained-incarnation' })
+  expect(identity).toBe(6)
   expect(state.open).toHaveBeenCalledOnce()
-  expect(state.open.mock.calls[0]?.[0]).toBe('livestore-eventlog@7.db')
+  expect(state.open.mock.calls[0]?.[0]).toBe('livestore-eventlog@6.db')
   expect(state.events).toEqual(['location', 'inventory', 'open', 'close', 'ledger', 'release'])
 })
 for (const kind of ['missing', 'old-format', 'unreadable'] as const)
   test(`retained ${kind} refuses before permissive native open`, async () => {
     if (kind === 'missing') state.entries = []
-    if (kind === 'old-format') state.entries = ['livestore-eventlog@6.db']
+    if (kind === 'old-format') state.entries = ['livestore-eventlog@7.db']
     if (kind === 'unreadable') state.failList = true
     expect((await Effect.runPromiseExit(withRetainedSource(opener(), binding, () => Effect.void)))._tag).toBe('Failure')
     expect(state.open).not.toHaveBeenCalled()

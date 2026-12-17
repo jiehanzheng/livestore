@@ -39,12 +39,16 @@ export type ExpoSourceLayout =
   | { readonly kind: 'retained' }
 
 /** Parent creation is advisory. Only the non-intermediate native mkdir of the exact final namespace grants creation. */
-export const allocateExpoSource = async (paths: ReturnType<typeof expoPersistencePaths>): Promise<ExpoSourceLayout> => {
+export const allocateExpoSource = async (
+  paths: ReturnType<typeof expoPersistencePaths>,
+  mode?: 'create' | 'existing',
+): Promise<ExpoSourceLayout> => {
   let parent = new Directory(paths.baseDirectory)
-  parent.create({ intermediates: true, idempotent: true })
+  if (mode !== 'existing') parent.create({ intermediates: true, idempotent: true })
   for (const name of paths.segments.slice(0, -1)) {
     const child = checkedChild(parent, name)
     if (child === undefined) {
+      if (mode === 'existing') throw new Error('Allocated source directory is missing')
       const created = new Directory(parent, name)
       created.create({ intermediates: true, idempotent: true })
       parent = created
@@ -54,9 +58,11 @@ export const allocateExpoSource = async (paths: ReturnType<typeof expoPersistenc
   if (finalName === undefined) throw new Error('Native SOURCE namespace is missing')
   const target = checkedChild(parent, finalName)
   if (target !== undefined) {
+    if (mode === 'create') throw new Error('Fresh source directory already exists')
     inspectSourceDirectory(target, paths, false)
     return { kind: 'retained' }
   }
+  if (mode === 'existing') throw new Error('Allocated source directory is missing')
   const candidate = new Directory(parent, finalName)
   // A raced creator or any native uncertainty is a refusal; never turn mkdir failure into freshness.
   await makeDirectoryAsync(candidate.uri, { intermediates: false })

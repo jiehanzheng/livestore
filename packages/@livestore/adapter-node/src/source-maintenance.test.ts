@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import { expect, test } from 'vitest'
 
-import { fromSyncSource, initializeSource, SourceIdentity } from '@livestore/common/source-db'
+import { fromSyncSource, initializeSource, SourceFormat } from '@livestore/common/source-db'
 import type { ApplicationBinding, SourceMaintenanceLocationOwner } from '@livestore/common/source-maintenance'
 import { withRetainedSource } from '@livestore/common/source-maintenance/internal'
 import { loadSqlite3Wasm } from '@livestore/sqlite-wasm/load-wasm'
@@ -132,7 +132,7 @@ test('retained maintenance reads only SOURCE and joins its close before location
     const opener = makeNodeSourceMaintenanceOpener({ binding, directory, fileName: 'eventlog.db', ...scope })
     await Effect.runPromise(
       withRetainedSource(opener, binding, (source) =>
-        SourceIdentity.read(source.handle).pipe(
+        SourceFormat.read(source.handle).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               expect(scope.held()).toBe(true)

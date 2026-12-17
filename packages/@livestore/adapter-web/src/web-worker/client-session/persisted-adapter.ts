@@ -25,7 +25,6 @@ import {
   getPersistedId,
 } from '../common/browser-environment.ts'
 import {
-  readPersistedStateDbFromClientSession,
   resetPersistedDataFromClientSession,
 } from '../common/persisted-sqlite.ts'
 import {
@@ -162,28 +161,6 @@ export const makePersistedAdapter =
             )
           }
 
-          // Note on fast-path booting:
-          // Instead of waiting for the leader worker to boot and then get a database snapshot from it,
-          // we're here trying to get the snapshot directly from storage
-          // we usually speeds up the boot process by a lot.
-          // We need to be extra careful though to not run into any race conditions or inconsistencies.
-          const dataFromFile =
-            options.experimental?.disableFastPath === true || opfsWarning !== undefined
-              ? undefined
-              : yield* readPersistedStateDbFromClientSession({ storageOptions, storeId, schema, makeSqliteDb }).pipe(
-                  Effect.tapError((error) =>
-                    Effect.logDebug(
-                      '[@livestore/adapter-web:client-session] Could not read persisted state db',
-                      error,
-                      {
-                        storeId,
-                      },
-                    ),
-                  ),
-                  // If we get any error here, we return `undefined` to fall back to the slow path
-                  Effect.orElseSucceed(() => undefined),
-                )
-
           // The same across all client sessions (i.e. tabs, windows)
           const clientId = options.clientId ?? getPersistedId(`clientId:${storeId}`, 'local')
           // Unique per client session (i.e. tab, window)
@@ -274,7 +251,8 @@ export const makePersistedAdapter =
           const writeSessionId = crypto.randomUUID()
           const { sqliteDb, snapshotByteLength, migrationsReport, pull } = yield* openSnapshotSession({
             expectedProjection: StateSnapshot.getProjectionIdentity(schema),
-            candidate: dataFromFile,
+            // A stock OPFS image has no live owner proof. Only the elected leader can admit a snapshot.
+            candidate: undefined,
             makeSqliteDb,
             open: (request) =>
               runInWorkerStream(
@@ -363,10 +341,6 @@ export const makePersistedAdapter =
                 storageOptions.requirePersistence === true || opfsWarning === undefined ? 'persisted' : 'in-memory',
             },
 
-            getSourceIncarnation: runInWorker(
-              'GetSourceIncarnation',
-              sharedWorker.GetSourceIncarnation({ writeSessionId }),
-            ),
             getSourceBackendId: runInWorker('GetSourceBackendId', sharedWorker.GetSourceBackendId({ writeSessionId })),
             getEventlogData: runInWorker('ExportEventlog', sharedWorker.ExportEventlog({})).pipe(
               Effect.timeoutOrDie(10_000),

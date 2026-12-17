@@ -115,7 +115,7 @@ test.each(['in-memory', 'fs'] as const)(
             owner = opened.dbEventlog
             proof = opened.initializedSource
             const identity = yield* assertInitialized(owner.handle, opened.initializedSource)
-            expect(identity.incarnation.length).toBeGreaterThan(0)
+            expect(identity).toBe(opened.initializedSource.formatVersion)
             expect(owner.fresh).toBeDefined()
             expect(owner.image).toBeDefined()
           }),

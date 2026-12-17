@@ -1,5 +1,4 @@
 import { Effect } from '@livestore/utils/effect'
-import { nanoid } from '@livestore/utils/nanoid'
 
 import { readCaptureArchive } from './archive.ts'
 import { digest, equal, ownJson } from './codec.ts'
@@ -15,10 +14,9 @@ import {
 
 export const snapshotDigest = (snapshot: SourceSnapshot) => digest(['source-recovery-state', 1, snapshot])
 export const plannedPostimage = (
-  plan: Pick<RecoveryAdoptionPlan, 'expected' | 'successorIncarnation' | 'targetBackendId'>,
+  plan: Pick<RecoveryAdoptionPlan, 'expected' | 'targetBackendId'>,
 ): SourceSnapshot => ({
   ...plan.expected,
-  sourceIdentity: { ...plan.expected.sourceIdentity, incarnation: plan.successorIncarnation },
   backendId: plan.targetBackendId,
   rowDigest: plan.expected.clearedMetadataRowDigest,
 })
@@ -40,14 +38,9 @@ export const prepareSourceAdoption = (
       )
     const eventDefinitionsDigest = yield* verifyDefinitions(request.eventDefinitions, decoded, target.events)
     yield* assertPositionPreserving(decoded, target.events, receipt.snapshot.acknowledgedHead)
-    const successorIncarnation = nanoid()
-    if (successorIncarnation === receipt.snapshot.sourceIdentity.incarnation)
-      return yield* Effect.fail(
-        new SourceMaintenanceError('successor-incarnation', 'Successor must differ from original SOURCE identity'),
-      )
-    const next = { expected: receipt.snapshot, successorIncarnation, targetBackendId: target.backendId }
+    const next = { expected: receipt.snapshot, targetBackendId: target.backendId }
     const base: Omit<RecoveryAdoptionPlan, 'planDigest'> = {
-      contract: 'livestore-source-adoption-v1',
+      contract: 'livestore-source-adoption-v2',
       binding: receipt.header.binding,
       captureDigest: receipt.captureDigest,
       expected: receipt.snapshot,
@@ -56,13 +49,12 @@ export const prepareSourceAdoption = (
       targetHead: target.head,
       targetPrefixDigest: target.prefixDigest,
       targetWitnessDigest: target.witnessDigest,
-      successorIncarnation,
       postimageDigest: yield* snapshotDigest(plannedPostimage(next)),
       eventDefinitionsDigest,
       policy: 'position-preserving-preserve-residual',
     }
     const plan: RecoveryAdoptionPlan = { ...base, planDigest: yield* adoptionPlanDigest(base) }
-    if (equal(plan.expected.sourceIdentity, receipt.header.sourceIdentity) === false)
-      return yield* Effect.fail(new SourceMaintenanceError('prepare-identity', 'Capture identity mismatch'))
+    if (equal(plan.expected.formatVersion, receipt.header.formatVersion) === false)
+      return yield* Effect.fail(new SourceMaintenanceError('prepare-format', 'Capture format mismatch'))
     return ownJson(plan)
   }).pipe(noSourceOpen)

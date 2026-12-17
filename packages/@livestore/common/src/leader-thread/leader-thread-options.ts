@@ -2,14 +2,14 @@ import type { Effect, Schema } from '@livestore/utils/effect'
 
 import type { BootStatus, MakeInMemorySqliteDb } from '../adapter-types.ts'
 import type { LiveStoreEvent, LiveStoreSchema } from '../schema/mod.ts'
-import type * as SourceIdentity from '../SourceIdentity.ts'
+import type * as SourceAdmission from '../source-db/admission.ts'
 import type { SyncOptions } from '../sync/sync.ts'
 import type { ShutdownChannel } from './shutdown-channel.ts'
 import type { DevtoolsOptions } from './types.ts'
 
 export interface MakeLeaderThreadLayerParams {
   /** SDK-owned source phase must complete before constructing the derived database. */
-  initializedSource: SourceIdentity.InitializedSource
+  initializedSource: SourceAdmission.InitializedSource
   storeId: string
   syncPayloadSchema: Schema.Decoder<Schema.Json> | undefined
   syncPayloadEncoded: Schema.Json | undefined

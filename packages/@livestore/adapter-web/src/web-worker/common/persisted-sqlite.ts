@@ -1,10 +1,9 @@
 import {
   LegacyStorageFormatError,
   liveStoreStorageFormatVersion,
-  StateSnapshot,
   type MakeSqliteDb,
 } from '@livestore/common'
-import { getStateDbBaseName, type LiveStoreSchema } from '@livestore/common/schema'
+import { SystemTables, getStateDbBaseName, type LiveStoreSchema } from '@livestore/common/schema'
 import type { OpfsSourceNamespace } from '@livestore/sqlite-wasm/browser'
 import {
   decodeAccessHandlePoolFilename,
@@ -107,11 +106,7 @@ export const readPersistedStateDbFromClientSession = Effect.fn(
             try: () => {
               db.import(snapshot)
               // Cache bytes have no source authority; the leader validates them during admission.
-              const provenance = StateSnapshot.readProvenance(db)
-              return (
-                provenance !== undefined &&
-                StateSnapshot.isSameProjection(provenance.projection, StateSnapshot.getProjectionIdentity(schema))
-              )
+              return db.select(`SELECT id FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1`).length === 1
             },
             catch: (cause) => new PersistedSqliteError({ message: 'Could not load persisted state snapshot', cause }),
           }).pipe(
@@ -171,25 +166,23 @@ export const sanitizeOpfsDir = Effect.fn('@livestore/adapter-web:sanitizeOpfsDir
   return `${directory}@${liveStoreStorageFormatVersion}`
 })
 
-// A directory entry is durable without a partial marker payload. Only the first
-// owner may create it, and a successor must hold the same namespace to resume.
-const SOURCE_INITIALIZATION_MARKER = '.livestore-source-initializing-v1'
-
 /** Discover before opening either database: pool creation would erase the distinction between absent and empty source. */
 export const discoverPersistedSource = Effect.fn('@livestore/adapter-web:discoverPersistedSource')(function* ({
   storageOptions,
   storeId,
   namespace,
+  sourceOpenMode,
 }: {
   storageOptions: WorkerSchema.StorageType
   storeId: string
   namespace?: OpfsSourceNamespace
+  sourceOpenMode?: 'create' | 'existing' | undefined
 }) {
   const directory = yield* sanitizeOpfsDir(storageOptions.directory, storeId)
-  const certify = (sourceWasAbsent: boolean, resumeInitialization = false) =>
+  const certify = (sourceWasAbsent: boolean) =>
     namespace === undefined
       ? undefined
-      : certifyOpfsSourceInventory(namespace, directory, sourceWasAbsent, resumeInitialization)
+      : certifyOpfsSourceInventory(namespace, directory, sourceWasAbsent)
   if (namespace !== undefined && (namespace.directory !== directory || namespace.isHeld() === false)) {
     return yield* Effect.die(new Error('OPFS discovery requires its exact live namespace authority'))
   }
@@ -204,15 +197,19 @@ export const discoverPersistedSource = Effect.fn('@livestore/adapter-web:discove
   const root = yield* opfs.getRootDirectoryHandle.pipe(Effect.mapError(unreadableStorage))
   const entries = yield* opfs.values(root).pipe(Stream.runCollect, Effect.mapError(unreadableStorage))
   // Refuse mixed roots too: an empty new root must not hide retained legacy source.
-  if (entries.some((entry) => entry.name === `${storageBase}@6`) === true) {
+  const other = entries.find(({ name }) => name !== directory && name.startsWith(storageBase + '@') &&
+    /^\d+$/.test(name.slice(storageBase.length + 1)))
+  if (other !== undefined) {
     return yield* new LegacyStorageFormatError({
       expectedFormatVersion: liveStoreStorageFormatVersion,
-      actualFormatVersion: 6,
+      actualFormatVersion: Number(other.name.slice(storageBase.length + 1)),
       storageBase,
       reason: 'Legacy OPFS storage requires explicit migration before opening this store',
     })
   }
   const exists = entries.some((entry) => entry.kind === 'directory' && entry.name === directory)
+  if (sourceOpenMode === 'existing' && !exists) return yield* unreadableStorage()
+  if (sourceOpenMode === 'create' && exists) return yield* unreadableStorage()
   if (exists === false && namespace === undefined) return { sourceIsNew: true }
   const current = yield* opfs
     .getDirectoryHandle(root, directory, { create: !exists })
@@ -228,16 +225,9 @@ export const discoverPersistedSource = Effect.fn('@livestore/adapter-web:discove
     ),
   )
   const sourceIsNew = filenames.includes('/eventlog.db') === false
-  const marker = currentEntries.find((entry) => entry.name === SOURCE_INITIALIZATION_MARKER)
-  if (marker !== undefined) {
-    if (marker.kind !== 'directory') return yield* unreadableStorage()
-    const contents = yield* opfs
-      .values(marker as FileSystemDirectoryHandle)
-      .pipe(Stream.runFirst, Effect.mapError(unreadableStorage))
-    if (Option.isSome(contents) === true || filenames.filter((name) => name === '/eventlog.db').length > 1)
-      return yield* unreadableStorage()
-  }
-  if (sourceIsNew === true && currentEntries.some((entry) => entry.kind === 'directory' && entry !== marker) === true) {
+  if (sourceIsNew && sourceOpenMode === 'existing') return yield* unreadableStorage()
+  if (filenames.filter((name) => name === '/eventlog.db').length > 1) return yield* unreadableStorage()
+  if (sourceIsNew === true && currentEntries.some((entry) => entry.kind === 'directory') === true) {
     return yield* new LegacyStorageFormatError({
       expectedFormatVersion: liveStoreStorageFormatVersion,
       storageBase,
@@ -251,21 +241,9 @@ export const discoverPersistedSource = Effect.fn('@livestore/adapter-web:discove
       reason: 'Retained database associations exist without the authoritative eventlog',
     })
   }
-  if (namespace !== undefined && sourceIsNew === true && marker === undefined) {
-    yield* opfs
-      .getDirectoryHandle(current, SOURCE_INITIALIZATION_MARKER, { create: true })
-      .pipe(Effect.mapError(unreadableStorage))
-  }
-  const inventory = certify(sourceIsNew, marker !== undefined)
-  const finishInitialization =
-    namespace !== undefined && (sourceIsNew === true || marker !== undefined)
-      ? opfs.removeEntry(current, SOURCE_INITIALIZATION_MARKER).pipe(Effect.mapError(unreadableStorage))
-      : undefined
-  return {
-    sourceIsNew,
-    ...(inventory === undefined ? {} : { inventory }),
-    ...(finishInitialization === undefined ? {} : { finishInitialization }),
-  }
+  const inventory = certify(sourceIsNew)
+  return { sourceIsNew, ...(inventory === undefined ? {} : { inventory }) }
+
 })
 
 export const getStateDbFileName = (schema: LiveStoreSchema) => `${getStateDbBaseName(schema)}.db`

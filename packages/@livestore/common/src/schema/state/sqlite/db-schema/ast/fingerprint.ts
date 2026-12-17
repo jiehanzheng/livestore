@@ -118,9 +118,7 @@ const schemaDescriptor = (schema: Schema.Top, cache: SchemaDescriptorCache): Can
   const document = SchemaRepresentation.toRepresentations([schema.ast, SchemaAST.toType(schema.ast)], {
     referencePolicy: () => undefined,
   })
-  // V1 omitted the JSON content's encoded shape (Number and NumberFromString
-  // could collide). This intentional format boundary must retain that content.
-  const descriptor: CanonicalValue = ['json-schema-v2', schemaRepresentationDescriptor(document)]
+  const descriptor: CanonicalValue = ['schema', schemaRepresentationDescriptor(document)]
   cache.set(schema, descriptor)
   return descriptor
 }
@@ -138,10 +136,6 @@ const schemaRepresentationDescriptor = (value: unknown, parentKey?: string): Can
         ? [key, renamedEffectCheckIds.get(entryValue) ?? entryValue]
         : [key, entryValue],
     )
-    const tag = sourceEntries.find(([key]) => key === '_tag')?.[1]
-    if (typeof tag === 'string' && Object.hasOwn(effectRepresentationTags, tag) === false) {
-      throw new Error(`Unsupported schema representation: ${tag}`)
-    }
     const isUnion = sourceEntries.some(([key, entryValue]) => key === '_tag' && entryValue === 'Union')
     // Effect rc.113 removed this representation field because unions only support `anyOf`.
     // Restore the old default so dependency upgrades preserve existing state fingerprints.
@@ -158,34 +152,14 @@ const schemaRepresentationDescriptor = (value: unknown, parentKey?: string): Can
   return canonicalValue(value)
 }
 
-const effectIgnoredFields = new Set(['annotations', 'isMutable'])
-
-const effectRepresentationTags = {
-  Declaration: true,
-  Reference: true,
-  Suspend: true,
-  Null: true,
-  Undefined: true,
-  Void: true,
-  Never: true,
-  Unknown: true,
-  Any: true,
-  String: true,
-  Number: true,
-  Boolean: true,
-  BigInt: true,
-  Symbol: true,
-  Literal: true,
-  UniqueSymbol: true,
-  ObjectKeyword: true,
-  Enum: true,
-  TemplateLiteral: true,
-  Arrays: true,
-  Objects: true,
-  Union: true,
-  Filter: true,
-  FilterGroup: true,
-} satisfies Record<SchemaRepresentation.Representation['_tag'] | SchemaRepresentation.Check['_tag'], true>
+/**
+ * Effect metadata fields that must not affect fingerprints.
+ *
+ * `content` was added in Effect 4.1 to describe JSON-string encodings. Before 4.1 the same information was an
+ * annotation (already ignored), and the decoded schema it carries is covered by the type-side representation.
+ * Ignoring it keeps existing state fingerprints stable across the upgrade.
+ */
+const effectIgnoredFields = new Set(['annotations', 'isMutable', 'content'])
 
 /** Maps renamed Effect check ids to the ids existing fingerprints were computed from, so the rename does not rebuild state. */
 const renamedEffectCheckIds = new Map([
