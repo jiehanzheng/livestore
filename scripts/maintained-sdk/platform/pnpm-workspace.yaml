@@ -1,0 +1,18 @@
+packages:
+  - 'packages/@livestore/*'
+autoInstallPeers: true
+strictPeerDependencies: true
+ignoreScripts: true
+overrides:
+  effect: 4.1.4
+  '@effect/platform-node': 4.1.4
+  '@effect/platform-node-shared': 4.1.4
+  '@effect/platform-bun': 4.1.4
+  '@effect/platform-browser': 4.1.4
+  '@effect/vitest': 4.1.4
+  '@effect/opentelemetry': 4.1.4
+peerDependencyRules:
+  allowedVersions:
+    typescript: '>=6.0.0'
+    vitest: '>=4.0.0'
+    unplugin: '>=3.0.0'

@@ -1,0 +1,10 @@
+{
+  "name": "maintained-sdk-platform-build",
+  "private": true,
+  "packageManager": "pnpm@12.16.0",
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "vitest": "4.1.9",
+    "@types/node": "25.3.3"
+  }
+}
