@@ -1,6 +1,7 @@
 import type * as otel from '@opentelemetry/api'
 
 import {
+  type AdapterError,
   type BackendIdMismatchError,
   type ClientSession,
   type ClientSessionSyncProcessor,
@@ -14,7 +15,15 @@ import {
 } from '@livestore/common'
 import type { StreamEventsOptions } from '@livestore/common/leader-thread'
 import type { LiveStoreEvent, LiveStoreSchema } from '@livestore/common/schema'
-import { type Context, Deferred, type Effect, Predicate, type Schema, type Scope } from '@livestore/utils/effect'
+import {
+  type Cause,
+  type Context,
+  Deferred,
+  type Effect,
+  Predicate,
+  type Schema,
+  type Scope,
+} from '@livestore/utils/effect'
 
 import type {
   LiveQuery,
@@ -29,6 +38,12 @@ import type { SqliteDbWrapper } from '../SqliteDbWrapper.ts'
 import type { ReferenceCountedSet } from '../utils/data-structures.ts'
 import type { StackInfo } from '../utils/stack-info.ts'
 import type { Store } from './store.ts'
+
+/** Per-call local admission evidence. Never a durability or remote acknowledgement receipt. */
+export type LocalCommitOutcome =
+  | { readonly _tag: 'AcceptedLocally' }
+  | { readonly _tag: 'RejectedBeforeEnqueue'; readonly cause: Cause.Cause<unknown> }
+  | { readonly _tag: 'Indeterminate'; readonly cause: Cause.Cause<unknown> }
 
 /**
  * Union type representing the possible states of a LiveStore context.
@@ -51,9 +66,10 @@ export type LiveStoreContext<TSchema extends LiveStoreSchema = LiveStoreSchema.A
       cause: IntentionalShutdownCause | StoreInterrupted | UnknownError
     }
 
+/** Reports the first accepted shutdown request/cause; it does not attest to completed local teardown. */
 export type ShutdownDeferred = Deferred.Deferred<
   IntentionalShutdownCause,
-  | UnknownError
+  | AdapterError
   | StoreInterrupted
   | MaterializeError
   | MaterializationJournal.MaterializationJournalError
@@ -61,7 +77,7 @@ export type ShutdownDeferred = Deferred.Deferred<
 >
 export const makeShutdownDeferred: Effect.Effect<ShutdownDeferred> = Deferred.make<
   IntentionalShutdownCause,
-  | UnknownError
+  | AdapterError
   | StoreInterrupted
   | MaterializeError
   | MaterializationJournal.MaterializationJournalError
@@ -114,6 +130,10 @@ export type StoreInternals = {
    * Do not close or mutate directly — use `store.shutdown(...)`.
    */
   readonly clientSession: ClientSession
+  /** Requests shutdown with a soft bound covering both adapter work and core teardown. */
+  readonly shutdown: ClientSession['shutdown']
+  /** Joins the one createStore-owned adapter hook and local teardown; the first observed failure wins. */
+  readonly shutdownAndWait: ClientSession['shutdown']
 
   /**
    * Wrapper around the local SQLite state database. Centralizes query
@@ -191,6 +211,8 @@ export type StoreInternals = {
  */
 export type StoreConstructorParams<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TContext = {}> = {
   clientSession: ClientSession
+  shutdown: ClientSession['shutdown']
+  shutdownAndWait: ClientSession['shutdown']
   schema: TSchema
   storeId: string
   context: TContext

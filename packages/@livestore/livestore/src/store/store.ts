@@ -17,11 +17,13 @@ import {
   prepareBindValues,
   QueryBuilderAstSymbol,
   resolveSessionIdSymbolInBindValues,
+  SqliteError,
   StateSqliteDb,
   StateHead,
   type StorageMode,
   type SyncState,
   UnknownError,
+  type AdapterError,
 } from '@livestore/common'
 import type { StreamEventsOptions } from '@livestore/common/leader-thread'
 import type { LiveStoreSchema } from '@livestore/common/schema'
@@ -53,6 +55,7 @@ import * as ReactiveStateSqliteDb from '../ReactiveStateSqliteDb.ts'
 import { SqliteDbWrapper } from '../SqliteDbWrapper.ts'
 import { ReferenceCountedSet } from '../utils/data-structures.ts'
 import { downloadBlob, exposeDebugUtils } from '../utils/dev.ts'
+import type { LocalCommitOutcome } from './store-types.ts'
 import {
   type Queryable,
   type RefreshReason,
@@ -192,6 +195,8 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
   //#region constructor
   constructor({
     clientSession,
+    shutdown,
+    shutdownAndWait,
     schema,
     otelOptions,
     context,
@@ -281,20 +286,16 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
           const otelContext = otel.trace.setSpan(otel.context.active(), span)
 
           const writeTablesForEvent = new Set<string>()
+          let executionFailure: SqliteError | undefined
 
           const exec = () => {
             for (const { statementSql, bindValues, writeTables = dbState.getTablesUsed(statementSql) } of execArgsArr) {
               try {
-                dbState.cachedExecute(statementSql, bindValues, {
-                  otelContext,
-                  writeTables,
-                })
+                dbState.cachedExecute(statementSql, bindValues, { otelContext, writeTables })
               } catch (cause) {
-                // TOOD refactor with `SqliteError`
-                throw UnknownError.make({
-                  cause,
-                  note: `Error executing materializer for event "${eventEncoded.name}".\nStatement: ${statementSql}\nBind values: ${JSON.stringify(bindValues)}`,
-                })
+                // Only this statement's native SQL failure is eligible for rollback evidence.
+                if (cause instanceof SqliteError) executionFailure = cause
+                throw cause
               }
 
               // durationMsTotal += durationMs
@@ -306,7 +307,16 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
             }
           }
 
-          const changeset = dbState.withChangeset(exec).changeset
+          const changeset = yield* Effect.try({
+            try: () => dbState.withChangeset(exec).changeset,
+            catch: (cause) => new UnknownError({ cause }),
+          }).pipe(
+            Effect.catch((error) =>
+              error.cause === executionFailure && executionFailure !== undefined
+                ? Effect.fail(executionFailure)
+                : Effect.die(error.cause),
+            ),
+          )
           yield* materializationJournal.record({ key: eventEncoded.seqNum, changeset })
 
           return { writeTables: writeTablesForEvent, materializerHash }
@@ -409,6 +419,8 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
         LiveStoreEvent.Client.Encoded
       >,
       clientSession,
+      shutdown,
+      shutdownAndWait,
       sqliteDbWrapper,
       effectContext,
       otel: otelObj,
@@ -871,19 +883,46 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
     ): void
     (options: StoreCommitOptions, buildEvents: CommitBatchBuilder<TSchema>): void
   } = (firstEventOrBatchBuilderOrOptions: any, ...restEvents: any[]) => {
+    this.executeCommit(firstEventOrBatchBuilderOrOptions, restEvents)
+  }
+
+  /**
+   * Reports this invocation's local admission only, never durability or server acknowledgement.
+   * Failed commits still shut down the Store. Argument/callback errors and calls after shutdown still throw.
+   */
+  commitWithOutcome: {
+    <const TCommitArg extends ReadonlyArray<LiveStoreEvent.Input.ForSchema<TSchema>>>(
+      ...list: TCommitArg
+    ): LocalCommitOutcome
+    (buildEvents: CommitBatchBuilder<TSchema>): LocalCommitOutcome
+    <const TCommitArg extends ReadonlyArray<LiveStoreEvent.Input.ForSchema<TSchema>>>(
+      options: StoreCommitOptions,
+      ...list: TCommitArg
+    ): LocalCommitOutcome
+    (options: StoreCommitOptions, buildEvents: CommitBatchBuilder<TSchema>): LocalCommitOutcome
+  } = (firstEventOrBatchBuilderOrOptions: any, ...restEvents: any[]) =>
+    this.executeCommit(firstEventOrBatchBuilderOrOptions, restEvents)
+
+  private executeCommit = (firstEventOrBatchBuilderOrOptions: unknown, restEvents: any[]): LocalCommitOutcome => {
     this.checkShutdown('commit')
 
     const { events, options } = this.getCommitArgs(firstEventOrBatchBuilderOrOptions, restEvents)
 
-    Effect.gen({ self: this }, function* () {
+    let rejection: LocalCommitOutcome | undefined
+    return Effect.gen({ self: this }, function* () {
       const commitsSpan = otel.trace.getSpan(this[StoreInternalsSymbol].otel.commitsSpanContext)
       commitsSpan?.addEvent('commit')
       const currentSpan = yield* OtelTracer.currentOtelSpan.pipe(Effect.orDie)
       commitsSpan?.addLink({ context: currentSpan.spanContext() })
 
-      if (events.length === 0) return
+      if (events.length === 0) return { _tag: 'AcceptedLocally' } as const
 
-      const { writeTables } = yield* this[StoreInternalsSymbol].syncProcessor.commit(events)
+      const outcome = yield* this[StoreInternalsSymbol].syncProcessor.commitWithOutcome(events)
+      if (outcome._tag === 'RejectedBeforeEnqueue') {
+        rejection = outcome
+        return yield* Effect.failCause(outcome.cause)
+      }
+      const { writeTables } = outcome
 
       const tablesToUpdate: [Ref<null, ReactivityGraphContext, RefreshReason>, null][] = []
       for (const tableName of writeTables) {
@@ -905,6 +944,7 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
         skipRefresh,
         otelContext: otel.trace.setSpan(otel.context.active(), currentSpan),
       })
+      return { _tag: 'AcceptedLocally' } as const
     }).pipe(
       Effect.withSpan('LiveStore:commit', {
         root: true,
@@ -923,7 +963,17 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
         ],
       }),
       Effect.tapCause(Effect.logError),
-      Effect.catchCause((cause) => Effect.forkChild(this.shutdown(cause))),
+      // This synchronous commit fiber ends immediately. Its child would be interrupted before the shutdown
+      // request is accepted, losing the original failure and notification. The request owns its cleanup once started.
+      Effect.catchCause((cause) =>
+        Effect.forkDetach(this.shutdown(cause)).pipe(
+          Effect.as(
+            rejection !== undefined && Cause.hasDies(cause) === false && Cause.hasInterrupts(cause) === false
+              ? rejection
+              : { _tag: 'Indeterminate' as const, cause },
+          ),
+        ),
+      ),
       Effect.runSyncWith(this[StoreInternalsSymbol].effectContext.services),
     )
   }
@@ -988,7 +1038,7 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
    */
   eventsStream = (
     options?: StoreEventsOptions<TSchema>,
-  ): Stream.Stream<LiveStoreEvent.Client.ForSchema<TSchema>, UnknownError> => {
+  ): Stream.Stream<LiveStoreEvent.Client.ForSchema<TSchema>, AdapterError> => {
     const { clientSession } = this[StoreInternalsSymbol]
     const eventSchema = LiveStoreEvent.Client.makeSchema(this.schema)
 
@@ -1059,12 +1109,7 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
    * ```
    */
   syncStatusStream = (): Stream.Stream<SyncStatus> => {
-    const syncStateSubscribable = this[StoreInternalsSymbol].syncProcessor.syncState
-
-    return Stream.concat(
-      Stream.fromEffect(syncStateSubscribable.pipe(Effect.map(this.makeSyncStatus))),
-      syncStateSubscribable.changes.pipe(Stream.map(this.makeSyncStatus)),
-    )
+    return this[StoreInternalsSymbol].syncProcessor.syncState.changes.pipe(Stream.map(this.makeSyncStatus))
   }
 
   /**
@@ -1089,14 +1134,26 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
   subscribeSyncStatus = (onUpdate: (status: SyncStatus) => void): Unsubscribe => {
     this.checkShutdown('subscribeSyncStatus')
 
+    let active = true
     const fiber = this.syncStatusStream().pipe(
-      Stream.tap((status) => Effect.sync(() => onUpdate(status))),
+      Stream.tap((status) =>
+        Effect.sync(() => {
+          if (active === true) onUpdate(status)
+        }),
+      ),
       Stream.runDrain,
       this.runEffectFork,
     )
 
     return () => {
-      Fiber.interrupt(fiber).pipe(Effect.runForkWith(this[StoreInternalsSymbol].effectContext.services))
+      if (active === false) return
+      active = false
+      // runEffectFork starts a lifetime-scoped child. Join its bootstrap fiber so
+      // unsubscribe interrupts the listener itself, including cancellation during startup.
+      Fiber.join(fiber).pipe(
+        Effect.flatMap(Fiber.interrupt),
+        Effect.runForkWith(this[StoreInternalsSymbol].effectContext.services),
+      )
     }
   }
 
@@ -1136,31 +1193,77 @@ export class Store<TSchema extends LiveStoreSchema = LiveStoreSchema.Any, TConte
   }
 
   /**
-   * Shuts down the store and closes the client session.
-   *
-   * This is called automatically when the store was created using the React or Effect API.
+   * Reads the opaque incarnation of the persisted eventlog owned by this open Store.
+   * Rejects if the Store closes or its adapter does not expose a persisted SOURCE.
+   * After recovery, call this on the reopened Store to read the new owner.
    */
-  shutdownPromise = async (cause?: UnknownError) => {
-    this.checkShutdown('shutdownPromise')
-
-    this[StoreInternalsSymbol].isShutdown = true
-    await this.shutdown(cause !== undefined ? Cause.fail(cause) : undefined).pipe(
-      this.runEffectFork,
-      Fiber.join,
-      Effect.runPromise,
-    )
+  async getSourceIncarnation(): Promise<string> {
+    const session = this[StoreInternalsSymbol]
+    if (session.isShutdown === true) throw new Error('Cannot read the SOURCE incarnation of a closed Store')
+    const read = session.clientSession.leaderThread.getSourceIncarnation
+    if (read === undefined) throw new Error('This adapter does not expose a persisted SOURCE incarnation')
+    const incarnation = await this.runEffectPromise(read)
+    if (this[StoreInternalsSymbol].isShutdown === true)
+      throw new Error('Store closed while reading the SOURCE incarnation')
+    return incarnation
   }
 
   /**
-   * Shuts down the store and closes the client session.
+   * Reads the persisted backend identity through this Store's admitted SOURCE owner.
+   * Returns null for a persisted SOURCE that has yet to bind to a backend.
+   */
+  async getSourceBackendId(): Promise<string | null> {
+    const session = this[StoreInternalsSymbol]
+    if (session.isShutdown === true) throw new Error('Cannot read the backend identity of a closed Store')
+    const read = session.clientSession.leaderThread.getSourceBackendId
+    if (read === undefined) throw new Error('This adapter does not expose a persisted SOURCE backend identity')
+    const backendId = await this.runEffectPromise(read)
+    if (this[StoreInternalsSymbol].isShutdown === true)
+      throw new Error('Store closed while reading the backend identity')
+    return backendId
+  }
+
+  /**
+   * Requests shutdown of the Store and client session with a bounded wait.
+   * Use shutdownAndWait for actual local teardown completion; remote owners are independent.
+   *
+   * This is called automatically when the store was created using the React or Effect API.
+   */
+  shutdownPromise = (cause?: AdapterError) =>
+    this.runEffectPromise(this.shutdown(cause !== undefined ? Cause.fail(cause) : undefined))
+
+  /**
+   * Starts or joins the once-only adapter shutdown and this Store's local teardown. Observes both
+   * completing or the first known failure, even if the other owner remains stalled.
+   * Rejection does not prove the other owner has finished or physical resources are closed.
+   * Repeated observers retain that same failure; success requires both owners to complete.
+   * Cancelling the observer leaves the shared cleanup running. This does not close a leader
+   * owned by another session or attest that its files are available for exclusive access.
+   */
+  shutdownAndWait = (
+    cause?: Cause.Cause<AdapterError | MaterializeError | MaterializationJournal.MaterializationJournalError>,
+  ): Effect.Effect<void> => {
+    this[StoreInternalsSymbol].isShutdown = true
+    return this[StoreInternalsSymbol].shutdownAndWait(
+      cause !== undefined ? Exit.failCause(cause) : Exit.succeed(IntentionalShutdownCause.make({ reason: 'manual' })),
+    )
+  }
+
+  /** Promise form of the strict local teardown observer; repeated calls share the same cleanup. */
+  shutdownAndWaitPromise = (cause?: AdapterError) =>
+    this.runEffectPromise(this.shutdownAndWait(cause !== undefined ? Cause.fail(cause) : undefined))
+
+  /**
+   * Requests shutdown of the Store and client session with a bounded wait.
+   * Use shutdownAndWait for actual local teardown completion; remote owners are independent.
    *
    * This is called automatically when the store was created using the React or Effect API.
    */
   shutdown = (
-    cause?: Cause.Cause<UnknownError | MaterializeError | MaterializationJournal.MaterializationJournalError>,
+    cause?: Cause.Cause<AdapterError | MaterializeError | MaterializationJournal.MaterializationJournalError>,
   ): Effect.Effect<void> => {
     this[StoreInternalsSymbol].isShutdown = true
-    return this[StoreInternalsSymbol].clientSession.shutdown(
+    return this[StoreInternalsSymbol].shutdown(
       cause !== undefined ? Exit.failCause(cause) : Exit.succeed(IntentionalShutdownCause.make({ reason: 'manual' })),
     )
   }

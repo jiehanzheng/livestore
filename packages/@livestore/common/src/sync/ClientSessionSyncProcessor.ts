@@ -7,6 +7,7 @@ import {
   Exit,
   FiberHandle,
   Option,
+  PubSub,
   Queue,
   References,
   Schema,
@@ -18,7 +19,8 @@ import {
 import type { ClientSession } from '../adapter-types.ts'
 import type { PullItem } from '../ClientSessionLeaderThreadProxy.ts'
 import { MaterializeError, MaterializerHashMismatchError, UnknownError } from '../errors.ts'
-import type { RejectedPushError } from '../leader-thread/RejectedPushError.ts'
+import type { AdapterError } from '../errors.ts'
+import { isRejectedPushError, type RejectedPushError } from '../leader-thread/RejectedPushError.ts'
 import * as MaterializationJournal from '../MaterializationJournal.ts'
 import * as EventSequenceNumber from '../schema/EventSequenceNumber/mod.ts'
 import * as LiveStoreEvent from '../schema/LiveStoreEvent/mod.ts'
@@ -35,7 +37,11 @@ export interface ClientSessionSyncProcessor {
   commit: (
     events: ReadonlyArray<LiveStoreEvent.Input.Decoded>,
   ) => Effect.Effect<{ writeTables: Set<string> }, ProcessorError>
-  /** Only used for debugging and observability. */
+  /** Local per-invocation result; failures outside confirmed rollback stay in the error channel. */
+  commitWithOutcome: (
+    events: ReadonlyArray<LiveStoreEvent.Input.Decoded>,
+  ) => Effect.Effect<ClientSessionCommitOutcome, ProcessorError>
+  /** Current completed status and scoped, replaying broadcast changes for every observer. */
   syncState: Subscribable.Subscribable<SyncState.SyncState>
   debug: {
     awaitDrainStarted: Effect.Effect<void>
@@ -44,6 +50,10 @@ export interface ClientSessionSyncProcessor {
     debugInfo: () => { rebaseCount: number; advanceCount: number }
   }
 }
+
+export type ClientSessionCommitOutcome =
+  | { readonly _tag: 'AcceptedLocally'; readonly writeTables: Set<string> }
+  | { readonly _tag: 'RejectedBeforeEnqueue'; readonly cause: Cause.Cause<ProcessorError> }
 
 export type RebaseBarrierPoint = 'before_leader_push_fiber_interrupt' | 'before_leader_push_fiber_run'
 
@@ -88,7 +98,6 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
   const dbState = yield* StateSqliteDb.StateSqliteDb
   const eventSchema = LiveStoreEvent.Client.makeSchemaMemo(schema)
   const jobs = yield* Queue.unbounded<RunnerJob>()
-  const syncStateUpdateQueue = yield* Queue.unbounded<SyncState.SyncState>()
   const shutdownDone = yield* Deferred.make<void>()
   const drainStartedSignal = yield* Deferred.make<void>()
   const rejectionObserved = yield* Deferred.make<void>()
@@ -99,6 +108,11 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
     push: { _tag: 'idle', queued: [] },
     nextOperationId: 1,
   }
+  // Each observer owns a subscription. Replay only the latest completed status so
+  // registration precedes the initial callback, which may synchronously commit.
+  const syncStateUpdates = yield* PubSub.unbounded<SyncState.SyncState>({ replay: 1 })
+  yield* PubSub.publish(syncStateUpdates, model.syncState)
+  yield* Effect.addFinalizer(() => PubSub.shutdown(syncStateUpdates))
   const debugInfo = { rebaseCount: 0, advanceCount: 0, rejectCount: 0 }
   /**
    * Development-only materializer hashes of this session's pending events. The leader confirms each event with its own
@@ -140,6 +154,7 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
           break
         case 'Stopped':
           model = { ...model, lifecycle: { _tag: 'stopped' } }
+          addToOutbox(PubSub.shutdown(syncStateUpdates))
           addToOutbox(Deferred.done(shutdownDone, message.exit))
           break
         default:
@@ -214,7 +229,7 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
 
   const commitLocalEvents = (
     events: ReadonlyArray<LiveStoreEvent.Input.Decoded>,
-  ): Effect.Effect<{ writeTables: Set<string> }, ProcessorError> =>
+  ): Effect.Effect<ClientSessionCommitOutcome, ProcessorError> =>
     Effect.gen(function* () {
       if (model.lifecycle._tag !== 'running') {
         return yield* Effect.die(
@@ -233,10 +248,30 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
         }, {}),
         ...(TRACE_VERBOSE === true ? { mergeResult: jsonStringify(result) } : {}),
       })
-      const { writeTables } = yield* materializeEvents(encoded).pipe(
-        SqliteDbHelper.withSavepoint(dbState),
+      const previousDebugHead = dbState.debug.head
+      const materialized = yield* materializeEvents(encoded).pipe(
         Effect.mapError((cause) => (cause._tag === 'SqliteError' ? new UnknownError({ cause }) : cause)),
+        SqliteDbHelper.withSavepointResult(dbState),
+        Effect.mapError((cause) => new UnknownError({ cause })),
       )
+      if (Exit.isFailure(materialized) === true) {
+        // Only the savepoint owner can establish rollback AND release. Defects and interruptions are not receipts.
+        dbState.debug.head = previousDebugHead
+        if (
+          Cause.hasDies(materialized.cause) === true ||
+          Cause.hasInterrupts(materialized.cause) === true ||
+          materialized.cause.reasons.some(
+            (reason) =>
+              Cause.isFailReason(reason) === true &&
+              SqliteDbHelper.containsSavepointCleanupFailure(reason.error) === true,
+          ) === true
+        ) {
+          return yield* Effect.failCause(materialized.cause)
+        }
+        return { _tag: 'RejectedBeforeEnqueue' as const, cause: materialized.cause }
+      }
+      const { writeTables, hashes } = materialized.value
+      for (const [key, hash] of hashes) pendingMaterializerHashes.set(key, hash)
       model = {
         ...model,
         syncState: result.newSyncState,
@@ -246,9 +281,9 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
             ? model.push
             : { ...model.push, queued: [...model.push.queued, ...result.newEvents] },
       }
-      addToOutbox(Queue.offer(syncStateUpdateQueue, model.syncState))
+      addToOutbox(PubSub.publish(syncStateUpdates, model.syncState))
       reserveNextPush()
-      return { writeTables }
+      return { _tag: 'AcceptedLocally' as const, writeTables }
     })
 
   const acceptPull = (
@@ -305,7 +340,7 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
         push: result._tag === 'rebase' ? { _tag: 'idle', queued: result.newSyncState.pending } : model.push,
       }
       if (result._tag === 'rebase') setReconciliation({ ...reconciliation, rebased: true })
-      addToOutbox(Queue.offer(syncStateUpdateQueue, model.syncState))
+      addToOutbox(PubSub.publish(syncStateUpdates, model.syncState))
       return { _tag: 'applied', writeTables }
     })
 
@@ -541,11 +576,14 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
     events: EventBatch,
   ) {
     const writeTables = new Set<string>()
+    const hashes = new Map<string, number>()
     for (const event of events) {
       const { writeTables: newWriteTables, materializerHash } = yield* materializeEvent(event, {
         materializerHashLeader: Option.none(),
       })
-      recordPendingHash(event, materializerHash)
+      if (materializerHash._tag === 'Some') {
+        hashes.set(EventSequenceNumber.Client.toString(event.seqNum), materializerHash.value)
+      }
       for (const table of newWriteTables) {
         writeTables.add(table)
       }
@@ -553,7 +591,7 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
     // One head write per batch: the savepoint commits the events and the head together.
     const last = events.at(-1)
     if (last !== undefined) yield* stateHead.set(last.seqNum)
-    return { writeTables }
+    return { writeTables, hashes }
   })
 
   /** Complete the SQLite step before the owner installs its matching model or delivers its outbox. */
@@ -717,7 +755,10 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
         pushHandle,
         Effect.suspend(() => clientSession.leaderThread.events.push(job.batch)).pipe(
           Effect.matchEffect({
-            onFailure: (error) => report({ _tag: 'PushRejected', operationId: job.operationId, error }),
+            onFailure: (error) =>
+              isRejectedPushError(error) === true
+                ? report({ _tag: 'PushRejected', operationId: job.operationId, error })
+                : reportFailure(Cause.fail(error)),
             onSuccess: () => report({ _tag: 'PushSucceeded', operationId: job.operationId }),
           }),
           Effect.catchCause((cause) =>
@@ -824,11 +865,20 @@ export const makeClientSessionSyncProcessor = Effect.fn('makeClientSessionSyncPr
         Effect.withSpan('client-session-sync-processor:shutdown'),
       ),
     commit: Effect.fn('client-session-sync-processor:commit')((events: ReadonlyArray<LiveStoreEvent.Input.Decoded>) =>
-      owned(commitLocalEvents(events)),
+      owned(commitLocalEvents(events)).pipe(
+        Effect.flatMap((outcome) =>
+          outcome._tag === 'AcceptedLocally'
+            ? Effect.succeed({ writeTables: outcome.writeTables })
+            : Effect.failCause(outcome.cause),
+        ),
+      ),
+    ),
+    commitWithOutcome: Effect.fn('client-session-sync-processor:commit')(
+      (events: ReadonlyArray<LiveStoreEvent.Input.Decoded>) => owned(commitLocalEvents(events)),
     ),
     syncState: Subscribable.make({
       get: Effect.sync(() => model.syncState),
-      changes: Stream.fromQueue(syncStateUpdateQueue),
+      changes: Stream.fromPubSub(syncStateUpdates),
     }),
     debug: {
       awaitDrainStarted: Deferred.await(drainStartedSignal),
@@ -844,7 +894,7 @@ interface RunnerHandles {
   readonly pull: FiberHandle.FiberHandle<void, never>
   readonly shutdown: FiberHandle.FiberHandle<void, never>
 }
-type ProcessorError = MaterializeError | MaterializationJournal.MaterializationJournalError | UnknownError
+type ProcessorError = MaterializeError | MaterializationJournal.MaterializationJournalError | AdapterError
 type EventBatch = ReadonlyArray<LiveStoreEvent.Client.Encoded>
 type Pull = typeof PullItem.Type
 /** Messages that change the model without returning a result to their sender. */

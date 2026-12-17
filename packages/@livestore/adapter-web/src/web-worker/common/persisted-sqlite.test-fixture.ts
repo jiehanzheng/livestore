@@ -11,12 +11,16 @@ import { getStateDbFileName, readPersistedStateDbFromClientSession, sanitizeOpfs
 /** Exercise the browser snapshot reader against a real AccessHandlePoolVFS file. */
 const run = Effect.gen(function* () {
   const sqlite3 = yield* Effect.promise(() => loadSqlite3Wasm())
-  const makeSqliteDb = sqliteDbFactory({ sqlite3 })
+  const makeSqliteDb = yield* sqliteDbFactory({ sqlite3 })
   const services = yield* Effect.context()
   const storeId = `rebuild-snapshot-${crypto.randomUUID()}`
   const storageOptions = { type: 'opfs' as const }
   const todos = State.SQLite.table({ name: 'todos', columns: { id: State.SQLite.text({ primaryKey: true }) } })
-  const schema = makeSchema({ events: [], state: State.SQLite.makeState({ tables: { todos }, materializers: {} }) })
+  const schema = makeSchema({
+    projectionRevision: 'persisted-sqlite-fixture-v1',
+    events: [],
+    state: State.SQLite.makeState({ tables: { todos }, materializers: {} }),
+  })
   const persisted = yield* Effect.acquireRelease(
     makeSqliteDb({
       _tag: 'opfs',
