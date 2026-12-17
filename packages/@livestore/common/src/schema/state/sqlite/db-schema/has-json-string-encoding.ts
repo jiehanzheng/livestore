@@ -1,13 +1,34 @@
 import { type SchemaAST, SchemaRepresentation } from '@livestore/utils/effect'
 
-/**
- * Since Effect 4.1 the JSON media type of `Schema.fromJsonString` lives on its (internal) encoding transformation
- * instead of a `contentMediaType` annotation. `SchemaRepresentation` is the public API that surfaces it, as
- * `content.mediaType` on the encoded string. References are inlined so unions can be inspected directly.
- */
-export const hasJsonStringEncoding = (ast: SchemaAST.AST): boolean =>
-  hasJsonMediaType(SchemaRepresentation.toRepresentation(ast, { referencePolicy: () => undefined }).representation)
+const cache = new WeakMap<SchemaAST.AST, boolean>()
 
-const hasJsonMediaType = (representation: SchemaRepresentation.Representation): boolean =>
-  (representation._tag === 'String' && representation.content?.mediaType === 'application/json') ||
-  (representation._tag === 'Union' && representation.types.some(hasJsonMediaType))
+export const hasJsonStringEncoding = (ast: SchemaAST.AST): boolean => {
+  const cached = cache.get(ast)
+  if (cached !== undefined) return cached
+  // Effect 4.1 carries actual encoding content on the public representation;
+  // the old AST annotation is no longer present and plain annotations are not codecs.
+  const document = SchemaRepresentation.toRepresentation(ast, { referencePolicy: () => undefined })
+  const visited = new Set<string>()
+  const hasJsonContent = (representation: SchemaRepresentation.Representation): boolean => {
+    switch (representation._tag) {
+      case 'String':
+        return representation.content?.mediaType === 'application/json'
+      case 'Union':
+        return representation.types.some(hasJsonContent)
+      case 'Suspend':
+        return hasJsonContent(representation.thunk)
+      case 'Reference': {
+        if (visited.has(representation.$ref) === true) return false
+        visited.add(representation.$ref)
+        const target = document.references[representation.$ref]
+        if (target === undefined) throw new Error(`Unresolved schema representation reference: ${representation.$ref}`)
+        return hasJsonContent(target)
+      }
+      default:
+        return false
+    }
+  }
+  const result = hasJsonContent(document.representation)
+  cache.set(ast, result)
+  return result
+}

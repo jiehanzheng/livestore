@@ -1,11 +1,17 @@
 import type { Schema } from '@livestore/utils/effect'
-import { Context, Effect, Option } from '@livestore/utils/effect'
+import { Context, Effect, Option, Semaphore } from '@livestore/utils/effect'
+import { nanoid } from '@livestore/utils/nanoid'
 
-import { MaterializeError, SqliteError, type SqliteDb } from '../adapter-types.ts'
-import * as EventlogSqliteDb from '../EventlogSqliteDb.ts'
+import { MaterializeError, ProjectionMismatchError, SqliteError, type SqliteDb } from '../adapter-types.ts'
 import * as MaterializationJournal from '../MaterializationJournal.ts'
-import { EventSequenceNumber, LiveStoreEvent } from '../schema/mod.ts'
+import { EventSequenceNumber, LiveStoreEvent, SystemTables } from '../schema/mod.ts'
+import type { LiveStoreSchema } from '../schema/mod.ts'
+import * as SourceFormat from '../source-db/format.ts'
+import { invalidateSourceLifecycle, sourceLifecycle } from '../source-db/lifecycle.ts'
+import { SourceContext, type SourceOwner } from '../source-db/owner.ts'
+import { SourceDbError } from '../source-db/role.ts'
 import * as StateHead from '../StateHead.ts'
+import * as StateSnapshot from '../StateSnapshot.ts'
 import * as StateSqliteDb from '../StateSqliteDb.ts'
 import * as Eventlog from './eventlog.ts'
 import type { MaterializeEvent } from './types.ts'
@@ -52,6 +58,12 @@ export type PersistError = MaterializeError | MaterializationJournal.Materializa
 
 export interface Service {
   readonly [TypeId]: TypeId
+  /** Snapshots wait for the persistence owner and cannot export an incomplete transition. */
+  readonly exportSnapshot: Effect.Effect<Uint8Array<ArrayBuffer>>
+  readonly admitSnapshot: (
+    request: StateSnapshot.AdmissionRequest,
+  ) => Effect.Effect<StateSnapshot.Admission, ProjectionMismatchError>
+  readonly resetSource: Effect.Effect<void, MaterializeError>
   readonly persistLocal: (plan: LocalPersistPlan) => Effect.Effect<LocalPersistReceipt, PersistError>
   readonly persistUpstream: (plan: UpstreamPersistPlan) => Effect.Effect<UpstreamPersistReceipt, PersistError>
 }
@@ -65,12 +77,69 @@ export class LeaderPersistence extends Context.Service<LeaderPersistence, Servic
   '@livestore/common/LeaderPersistence',
 ) {}
 
-export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent }) =>
+export const make = ({ materializeEvent, schema }: { materializeEvent: MaterializeEvent; schema: LiveStoreSchema }) =>
   Effect.gen(function* () {
     const dbState = yield* StateSqliteDb.StateSqliteDb
-    const dbEventlog = yield* EventlogSqliteDb.EventlogSqliteDb
+    const source = yield* SourceContext
+    if (
+      (source.persistence.kind === 'native-shared-host' && dbState.transactionHost !== source.persistence.host) ||
+      (source.persistence.kind === 'independent' && dbState.transactionHost !== undefined)
+    ) {
+      return yield* Effect.die('SOURCE and STATE must share the same physical transaction host')
+    }
     const materializationJournal = yield* MaterializationJournal.MaterializationJournal
     const stateHead = yield* StateHead.StateHead
+    const sourceEpoch = source.handle[sourceLifecycle].epoch
+    yield* SourceFormat.read(source.handle)
+    const projection = StateSnapshot.getProjectionIdentity(schema)
+    if (
+      source.handle[sourceLifecycle].epoch !== sourceEpoch ||
+      source.handle[sourceLifecycle].phase !== 'open' ||
+      dbState.select(`SELECT id FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1`).length !== 1 ||
+      EventSequenceNumber.Client.isEqual(
+        StateHead.readFromDb(dbState),
+        yield* Eventlog.getClientHeadFromDb(source.handle),
+      ) === false
+    ) {
+      return yield* Effect.die('Leader persistence requires a completed source-bound projection')
+    }
+    const fence: PersistenceFence = {
+      failed: false,
+      sourceEpoch,
+      proofVersion: StateSnapshot.PROOF_VERSION,
+      ownerId: nanoid(),
+      transitionId: nanoid(),
+      projection,
+    }
+    // A new owner cannot inherit another process's admission/catch-up identity.
+    yield* Effect.sync(() => StateSnapshot.writeProvenance(dbState, provenanceFor(fence)))
+    const semaphore = yield* Semaphore.make(1)
+
+    const outsideNativeFrame =
+      (operation: string) =>
+      <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.gen(function* () {
+          if (
+            source.persistence.kind === 'native-shared-host' &&
+            (yield* source.persistence.host.inTransaction) === true
+          ) {
+            fence.failed = true
+            // Reenter only to taint the borrowed frame: catching this refusal must not let its host commit.
+            return yield* source.persistence.host
+              .runTransaction(
+                Effect.fail(
+                  MaterializeError.make({
+                    cause: new SqliteError({ cause: 'Leader persistence requires its own outer native host boundary' }),
+                    note: operation,
+                  }),
+                ),
+              )
+              .pipe(
+                Effect.mapError((cause) => (cause instanceof SqliteError ? MaterializeError.make({ cause }) : cause)),
+              )
+          }
+          return yield* effect
+        })
 
     const materializeEvents = (
       events: ReadonlyArray<LiveStoreEvent.Client.Encoded>,
@@ -82,18 +151,24 @@ export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent 
             pulledEvents.find(({ event: pulledEvent }) =>
               EventSequenceNumber.Client.isEqual(event.seqNum, pulledEvent.seqNum),
             )?.syncMetadata ?? Option.none()
-          const { hash } = yield* materializeEvent(event, { syncMetadata })
+          const { hash } = yield* materializeEvent(event, { syncMetadata }).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof SourceDbError ? MaterializeError.make({ cause: new SqliteError({ cause }) }) : cause,
+            ),
+          )
           return LiveStoreEvent.Client.MaterializerHash.make({ eventNum: event.seqNum, hash })
         }),
       )
 
     const persistLocal: Service['persistLocal'] = ({ events }) =>
       withCoordinatedTransactions(
-        { dbState, dbEventlog },
+        { dbState, source, fence },
         Effect.gen(function* () {
           const materializerHashes = yield* materializeEvents(events)
           const persistedStateHead = yield* stateHead.get.pipe(
-            Effect.mapError((cause) => MaterializeError.make({ cause })),
+            Effect.mapError((cause) =>
+              MaterializeError.make({ cause: cause instanceof SourceDbError ? new SqliteError({ cause }) : cause }),
+            ),
           )
 
           return {
@@ -104,6 +179,8 @@ export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent 
           }
         }),
       ).pipe(
+        semaphore.withPermits(1),
+        outsideNativeFrame('persistLocal'),
         Effect.withSpan('@livestore/common:LeaderPersistence:persistLocal', {
           attributes: { batchSize: events.length },
         }),
@@ -111,7 +188,7 @@ export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent 
 
     const persistUpstream: Service['persistUpstream'] = (plan) =>
       withCoordinatedTransactions(
-        { dbState, dbEventlog },
+        { dbState, source, fence },
         Effect.gen(function* () {
           const rollbackEventNums = plan.rollbackEvents.map((event) => event.seqNum)
 
@@ -120,9 +197,17 @@ export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent 
             // in the eventlog. The replacement events can then be applied from the restored head.
             const headAfterRollback = plan.rollbackEvents[0]!.parentSeqNum
             yield* materializationJournal.rollback(rollbackEventNums)
-            yield* stateHead.set(headAfterRollback).pipe(Effect.mapError((cause) => MaterializeError.make({ cause })))
-            yield* Eventlog.deleteEvents(dbEventlog, rollbackEventNums).pipe(
-              Effect.mapError((cause) => MaterializeError.make({ cause })),
+            yield* stateHead
+              .set(headAfterRollback)
+              .pipe(
+                Effect.mapError((cause) =>
+                  MaterializeError.make({ cause: cause instanceof SourceDbError ? new SqliteError({ cause }) : cause }),
+                ),
+              )
+            yield* Eventlog.deleteEvents(yield* SourceContext, rollbackEventNums).pipe(
+              Effect.mapError((cause) =>
+                MaterializeError.make({ cause: cause instanceof SourceDbError ? new SqliteError({ cause }) : cause }),
+              ),
             )
           }
 
@@ -135,8 +220,10 @@ export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent 
                 isSameSequencePosition(event.seqNum, confirmedEvent.seqNum),
               ),
             )
-            yield* Eventlog.updateSyncMetadataForDb(dbEventlog, confirmedPulledEvents).pipe(
-              Effect.mapError((cause) => MaterializeError.make({ cause })),
+            yield* Eventlog.updateSyncMetadataForDb(yield* SourceContext, confirmedPulledEvents).pipe(
+              Effect.mapError((cause) =>
+                MaterializeError.make({ cause: cause instanceof SourceDbError ? new SqliteError({ cause }) : cause }),
+              ),
             )
           }
 
@@ -144,10 +231,16 @@ export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent 
           yield* materializationJournal.discardUpTo(plan.backendHead)
 
           // The backend head and the corresponding event inserts share this eventlog transaction.
-          yield* updateBackendHead(dbEventlog, plan.backendHead)
+          yield* Eventlog.updateBackendHead(yield* SourceContext, plan.backendHead).pipe(
+            Effect.mapError((cause) =>
+              MaterializeError.make({ cause: cause instanceof SourceDbError ? new SqliteError({ cause }) : cause }),
+            ),
+          )
 
           const persistedStateHead = yield* stateHead.get.pipe(
-            Effect.mapError((cause) => MaterializeError.make({ cause })),
+            Effect.mapError((cause) =>
+              MaterializeError.make({ cause: cause instanceof SourceDbError ? new SqliteError({ cause }) : cause }),
+            ),
           )
 
           return {
@@ -160,6 +253,8 @@ export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent 
           }
         }),
       ).pipe(
+        semaphore.withPermits(1),
+        outsideNativeFrame('persistUpstream'),
         Effect.withSpan('@livestore/common:LeaderPersistence:persistUpstream', {
           attributes: {
             batchSize: plan.events.length,
@@ -169,7 +264,78 @@ export const make = ({ materializeEvent }: { materializeEvent: MaterializeEvent 
         }),
       )
 
-    return LeaderPersistence.of({ [TypeId]: TypeId, persistLocal, persistUpstream })
+    const assertCompleted = () =>
+      Effect.gen(function* () {
+        if (
+          isSourceCurrent(source, fence) === false ||
+          StateSnapshot.isEqual(StateSnapshot.readProvenance(dbState), fence) === false ||
+          EventSequenceNumber.Client.isEqual(
+            StateHead.readFromDb(dbState),
+            yield* Eventlog.getClientHeadFromDb(source.handle),
+          ) === false
+        ) {
+          throw new Error('Cannot export inconsistent leader state; reopen from the eventlog')
+        }
+        if (isSourceCurrent(source, fence) === false) throw new Error('SOURCE changed during snapshot validation')
+      })
+    // Native bootstrap may stage snapshot bytes inside its host frame; the adapter releases that bundle only after commit.
+    const exportSnapshot = Effect.gen(function* () {
+      yield* assertCompleted().pipe(Effect.orDie)
+      return dbState.export()
+    }).pipe(semaphore.withPermits(1))
+    const admitSnapshot: Service['admitSnapshot'] = ({ expectedProjection, candidate }) =>
+      Effect.gen(function* () {
+        if (StateSnapshot.isSameProjection(expectedProjection, projection) === false) {
+          return yield* ProjectionMismatchError.make({ expected: expectedProjection, actual: projection })
+        }
+        yield* assertCompleted().pipe(Effect.orDie)
+        return yield* Effect.sync(() => {
+          const provenance = provenanceFor(fence)
+          return StateSnapshot.isEqual(candidate, provenance) === true
+            ? { _tag: 'Accepted' as const, provenance }
+            : { _tag: 'StaleSnapshot' as const, provenance, snapshot: dbState.export() }
+        })
+      }).pipe(semaphore.withPermits(1))
+
+    const reset = Effect.gen(function* () {
+      fence.failed = true
+      // Invalidate this image before reset. Other retained projections must pass replay on their next open.
+      yield* executeStatement(dbState, `DELETE FROM ${SystemTables.REBUILD_META_TABLE}`)
+      yield* source
+        .write((transaction) =>
+          Effect.gen(function* () {
+            yield* transaction.execute(`DELETE FROM ${SystemTables.EVENTLOG_META_TABLE}`)
+            yield* transaction.execute(`DELETE FROM ${SystemTables.SYNC_STATUS_TABLE}`)
+            yield* transaction.execute(`INSERT INTO ${SystemTables.SYNC_STATUS_TABLE} (head) VALUES (0)`)
+            invalidateSourceLifecycle(transaction[sourceLifecycle])
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            MaterializeError.make({ cause: cause instanceof SourceDbError ? new SqliteError({ cause }) : cause }),
+          ),
+        )
+      const tables = dbState.select<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+      )
+      for (const { name } of tables) yield* executeStatement(dbState, `DROP TABLE "${name.replaceAll('"', '""')}"`)
+    })
+    const resetSource = (
+      source.persistence.kind === 'native-shared-host' ? source.persistence.host.runTransaction(reset) : reset
+    ).pipe(
+      Effect.mapError((cause) => (cause instanceof SqliteError ? MaterializeError.make({ cause }) : cause)),
+      semaphore.withPermits(1),
+      outsideNativeFrame('resetSource'),
+    )
+
+    return LeaderPersistence.of({
+      [TypeId]: TypeId,
+      persistLocal,
+      persistUpstream,
+      exportSnapshot,
+      admitSnapshot,
+      resetSource,
+    })
   })
 
 /**
@@ -181,64 +347,101 @@ export const isSameSequencePosition = (
   right: EventSequenceNumber.Client.Composite,
 ) => left.global === right.global && left.client === right.client
 
-const withCoordinatedTransactions = <A, E, R>(
-  { dbState, dbEventlog }: { dbState: SqliteDb; dbEventlog: SqliteDb },
-  effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E | MaterializeError, R> => {
-  // These flags let cleanup roll back whichever transaction was actually opened or left behind by a failed commit.
+type PersistenceFence = {
+  failed: boolean
+  // Epoch belongs to this live owner; persisted projections must survive a fresh owner with a new lifecycle.
+  sourceEpoch: number
+  proofVersion: typeof StateSnapshot.PROOF_VERSION
+  ownerId: string
+  transitionId: string
+  projection: StateSnapshot.ProjectionIdentity
+}
+
+const provenanceFor = ({ failed: _failed, sourceEpoch: _sourceEpoch, ...provenance }: PersistenceFence) => provenance
+
+const isSourceCurrent = (source: SourceOwner, fence: PersistenceFence) =>
+  fence.failed === false &&
+  source.handle[sourceLifecycle].phase === 'open' &&
+  source.handle[sourceLifecycle].epoch === fence.sourceEpoch
+
+const withCoordinatedTransactions = <A, R>(
+  { dbState, source, fence }: { dbState: SqliteDb; source: SourceOwner; fence: PersistenceFence },
+  effect: Effect.Effect<A, PersistError, R>,
+): Effect.Effect<A, PersistError, Exclude<R, SourceContext>> => {
+  const host = source.persistence.kind === 'native-shared-host' ? source.persistence.host : undefined
+  const sameHost = host === dbState.transactionHost
   let stateTransactionOpen = false
-  let eventlogTransactionOpen = false
 
-  const rollbackOpenTransactions = Effect.gen(function* () {
-    if (eventlogTransactionOpen === true) {
-      yield* executeTransactionStatement(dbEventlog, 'ROLLBACK').pipe(Effect.ignore)
-      eventlogTransactionOpen = false
-    }
-    if (stateTransactionOpen === true) {
-      yield* executeTransactionStatement(dbState, 'ROLLBACK').pipe(Effect.ignore)
-      stateTransactionOpen = false
-    }
+  const rollbackState = Effect.suspend(() =>
+    stateTransactionOpen === true ? executeStatement(dbState, 'ROLLBACK').pipe(Effect.ignore) : Effect.void,
+  )
+  const assertCurrent = (): void => {
+    if (!isSourceCurrent(source, fence)) throw new SqliteError({ cause: 'SOURCE changed during leader persistence' })
+  }
+  const requireCurrent = Effect.try({
+    try: () => assertCurrent(),
+    catch: (cause) => MaterializeError.make({ cause: new SqliteError({ cause }) }),
   })
-
-  return Effect.gen(function* () {
-    yield* executeTransactionStatement(dbState, 'BEGIN TRANSACTION')
-    stateTransactionOpen = true
-    yield* executeTransactionStatement(dbEventlog, 'BEGIN TRANSACTION')
-    eventlogTransactionOpen = true
-
-    const result = yield* effect
-
-    // SQLite cannot atomically commit independent databases. Commit state first so a failed state
-    // commit never publishes an eventlog head that claims the state transition is durable.
-    yield* executeTransactionStatement(dbState, 'COMMIT')
-    stateTransactionOpen = false
-    yield* executeTransactionStatement(dbEventlog, 'COMMIT')
-    eventlogTransactionOpen = false
-
+  const transaction = Effect.gen(function* () {
+    if (sameHost === false || isSourceCurrent(source, fence) === false) {
+      return yield* MaterializeError.make({
+        cause: new SqliteError({ cause: 'Leader persistence is fenced until reopen' }),
+      })
+    }
+    const result = yield* source.write((transaction) =>
+      Effect.gen(function* () {
+        // Owner admission can wait behind an image replacement; validate the acquired generation before touching STATE.
+        yield* requireCurrent
+        yield* executeStatement(dbState, 'BEGIN TRANSACTION')
+        stateTransactionOpen = true
+        const scoped: SourceOwner = { ...source, handle: transaction, write: (use) => use(transaction) }
+        const result = yield* effect.pipe(Effect.provideService(SourceContext, scoped))
+        // Independent databases commit STATE first. SOURCE owns its commit and any truthful cleanup itself.
+        yield* requireCurrent
+        yield* executeStatement(dbState, 'COMMIT')
+        stateTransactionOpen = false
+        return result
+      }).pipe(Effect.ensuring(rollbackState)),
+    )
+    // An independent SOURCE commit has now settled; native work remains inside the shared host frame.
+    yield* requireCurrent
     return result
-  }).pipe(
-    Effect.ensuring(rollbackOpenTransactions),
-    // Do not allow cancellation between the two commits and the cleanup that follows a failure.
+  })
+  return (host === undefined ? transaction : host.runTransaction(transaction)).pipe(
+    Effect.mapError((error) =>
+      error instanceof SourceDbError
+        ? MaterializeError.make({ cause: new SqliteError({ cause: error }) })
+        : error instanceof SqliteError
+          ? MaterializeError.make({ cause: error })
+          : error,
+    ),
+    Effect.flatMap((result) =>
+      Effect.try({
+        try: () => {
+          // Check and publish synchronously: an Effect scheduling boundary here could otherwise admit a replacement.
+          assertCurrent()
+          fence.transitionId = nanoid()
+          StateSnapshot.writeProvenance(dbState, provenanceFor(fence))
+          return result
+        },
+        catch: (cause) => MaterializeError.make({ cause: new SqliteError({ cause }) }),
+      }),
+    ),
+    Effect.onExit((exit) =>
+      Effect.sync(() => {
+        if (exit._tag === 'Failure') fence.failed = true
+      }),
+    ),
     Effect.uninterruptible,
   )
 }
 
-const executeTransactionStatement = (db: SqliteDb, statement: 'BEGIN TRANSACTION' | 'COMMIT' | 'ROLLBACK') =>
+const executeStatement = (db: SqliteDb, statement: string) =>
   Effect.try({
     try: () => db.execute(statement),
     catch: (cause) =>
       MaterializeError.make({
         cause: new SqliteError({ cause, query: { sql: statement, bindValues: [] } }),
         note: `Leader sync transaction failed during ${statement}`,
-      }),
-  })
-
-const updateBackendHead = (dbEventlog: SqliteDb, head: EventSequenceNumber.Client.Composite) =>
-  Effect.try({
-    try: () => Eventlog.updateBackendHead(dbEventlog, head),
-    catch: (cause) =>
-      MaterializeError.make({
-        cause: new SqliteError({ cause }),
-        note: 'Failed to persist the leader sync backend head',
       }),
   })

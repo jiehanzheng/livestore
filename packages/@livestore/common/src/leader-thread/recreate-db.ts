@@ -1,53 +1,75 @@
 import { Effect, Queue } from '@livestore/utils/effect'
+import { nanoid } from '@livestore/utils/nanoid'
 
 import type { MigrationsReport } from '../defs.ts'
-import type * as EventlogSqliteDb from '../EventlogSqliteDb.ts'
+import * as EventlogSqliteDb from '../EventlogSqliteDb.ts'
 import {
   type BootStatus,
   type MaterializeError,
-  type MaterializationJournal,
   migrateDb,
   rematerializeFromEventlog,
   type SqliteDb,
-  type SqliteError,
+  SqliteError,
   UnknownError,
 } from '../index.ts'
+import * as MaterializationJournal from '../MaterializationJournal.ts'
 import type { LiveStoreSchema } from '../schema/mod.ts'
-import { SystemTables } from '../schema/mod.ts'
+import { EventSequenceNumber, SystemTables } from '../schema/mod.ts'
+import type { SourceDbError } from '../source-db/role.ts'
+import * as SourceAdmission from '../source-db/admission.ts'
+import * as StateHead from '../StateHead.ts'
 import * as StateSqliteDb from '../StateSqliteDb.ts'
-import { configureConnection, execSql } from './connection.ts'
+import { configureConnection } from './connection.ts'
+import * as Eventlog from './eventlog.ts'
 import type { MaterializeEvent } from './types.ts'
 import { STATE_REBUILD_BATCH_SIZE_DEFAULT } from './types.ts'
 
-export const hasCompletedState = (db: SqliteDb): boolean => {
-  const tableNames = new Set(db.select<{ name: string }>('SELECT name FROM sqlite_master').map((_) => _.name))
-  return (
-    SystemTables.stateSystemTables.every((table) => tableNames.has(table.sqliteDef.name)) &&
-    db.select(`SELECT id FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1`).length === 1
-  )
+export const hasCompletedState = (
+  db: SqliteDb,
+  { sourceHead }: { sourceHead: EventSequenceNumber.Client.Composite },
+): boolean => {
+  try {
+    const tableNames = new Set(db.select<{ name: string }>('SELECT name FROM sqlite_master').map((row) => row.name))
+    if (SystemTables.stateSystemTables.every((table) => tableNames.has(table.sqliteDef.name)) === false) return false
+    // A crash between independent commits can leave a valid stock marker but a different rebase generation.
+    return (
+      db.select(`SELECT id FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1`).length === 1 &&
+      EventSequenceNumber.Client.isEqual(StateHead.readFromDb(db), sourceHead)
+    )
+  } catch {
+    // Derived bytes are disposable: unreadable proof/head metadata requires replay from the validated source.
+    return false
+  }
 }
 
-/** Marks a successfully prepared state database as safe to use without rebuilding it. */
 export const markStateAsCompleted = (db: SqliteDb): Effect.Effect<void, SqliteError> =>
-  execSql(db, `INSERT OR IGNORE INTO ${SystemTables.REBUILD_META_TABLE} (id) VALUES (1)`, {})
+  Effect.try({
+    try: () => db.execute(`INSERT OR IGNORE INTO ${SystemTables.REBUILD_META_TABLE} (id) VALUES (1)`),
+    catch: (cause) => new SqliteError({ cause }),
+  })
 
 export const recreateDb = ({
   schema,
+  initializedSource,
   bootStatusQueue,
   materializeEvent,
   stateRebuildBatchSize = STATE_REBUILD_BATCH_SIZE_DEFAULT,
 }: {
   schema: LiveStoreSchema
+  initializedSource: SourceAdmission.InitializedSource
   bootStatusQueue: Queue.Queue<BootStatus>
   materializeEvent: MaterializeEvent
   stateRebuildBatchSize?: number
 }): Effect.Effect<
   { migrationsReport: MigrationsReport },
-  UnknownError | MaterializeError | MaterializationJournal.MaterializationJournalError | SqliteError,
+  UnknownError | MaterializeError | MaterializationJournal.MaterializationJournalError | SqliteError | SourceDbError,
   EventlogSqliteDb.EventlogSqliteDb | StateSqliteDb.StateSqliteDb
 > =>
   Effect.gen(function* () {
     const dbState = yield* StateSqliteDb.StateSqliteDb
+    const source = yield* EventlogSqliteDb.EventlogSqliteDb
+    yield* SourceAdmission.assertInitialized(source.handle, initializedSource)
+    const hookContext = Object.freeze({ attemptId: nanoid() })
     const hooks = schema.state.sqlite.migrations.hooks
 
     yield* Effect.addFinalizer(
@@ -59,7 +81,9 @@ export const recreateDb = ({
     yield* configureConnection(dbState, { foreignKeys: true })
 
     // @effect-diagnostics-next-line anyUnknownInErrorContext:off -- user hook errors are immediately normalized to LiveStore UnknownError
-    yield* Effect.trySyncOrPromiseOrEffect(() => hooks?.init?.(dbState)).pipe(UnknownError.mapToUnknownError)
+    yield* Effect.trySyncOrPromiseOrEffect(() => hooks?.init?.(dbState, hookContext)).pipe(
+      UnknownError.mapToUnknownError,
+    )
 
     const migrationsReport = yield* migrateDb({
       db: dbState,
@@ -68,7 +92,9 @@ export const recreateDb = ({
     })
 
     // @effect-diagnostics-next-line anyUnknownInErrorContext:off -- user hook errors are immediately normalized to LiveStore UnknownError
-    yield* Effect.trySyncOrPromiseOrEffect(() => hooks?.pre?.(dbState)).pipe(UnknownError.mapToUnknownError)
+    yield* Effect.trySyncOrPromiseOrEffect(() => hooks?.pre?.(dbState, hookContext)).pipe(
+      UnknownError.mapToUnknownError,
+    )
 
     yield* rematerializeFromEventlog({
       dbState,
@@ -79,11 +105,31 @@ export const recreateDb = ({
         Queue.offer(bootStatusQueue, { stage: 'rehydrating', progress: { done, total } }),
     })
 
-    // @effect-diagnostics-next-line anyUnknownInErrorContext:off -- user hook errors are immediately normalized to LiveStore UnknownError
-    yield* Effect.trySyncOrPromiseOrEffect(() => hooks?.post?.(dbState)).pipe(UnknownError.mapToUnknownError)
+    // Replay includes confirmed source events, but only retained pending work needs rollback records.
+    const dbEventlog = yield* EventlogSqliteDb.EventlogSqliteDb
+    const journal = yield* MaterializationJournal.make
+    yield* journal.discardUpTo(
+      EventSequenceNumber.Client.Composite.make({
+        global: yield* Eventlog.getBackendHeadFromDb(dbEventlog.handle),
+        client: 0,
+      }),
+    )
+
+    const post = hooks?.post
+    if (post !== undefined) {
+      // The post hook observes replay before publication. Its witness must
+      // still describe the initialized SOURCE that this leader holds.
+      yield* SourceAdmission.assertInitialized(source.handle, initializedSource)
+      // @effect-diagnostics-next-line anyUnknownInErrorContext:off -- user hook errors are immediately normalized to LiveStore UnknownError
+      yield* Effect.trySyncOrPromiseOrEffect(() => post.call(hooks, dbState, hookContext)).pipe(
+        UnknownError.mapToUnknownError,
+      )
+    }
 
     // Keep this out of finalizers, which also run on failure and interruption.
+    yield* SourceAdmission.assertInitialized(source.handle, initializedSource)
     yield* markStateAsCompleted(dbState)
+    yield* SourceAdmission.assertInitialized(source.handle, initializedSource)
 
     return { migrationsReport }
   }).pipe(
