@@ -1,11 +1,17 @@
-import { liveStoreStorageFormatVersion, type MakeSqliteDb } from '@livestore/common'
-import { hasCompletedState } from '@livestore/common/leader-thread'
-import { getStateDbBaseName, type LiveStoreSchema } from '@livestore/common/schema'
+import {
+  LegacyStorageFormatError,
+  liveStoreStorageFormatVersion,
+  type MakeSqliteDb,
+} from '@livestore/common'
+import { SystemTables, getStateDbBaseName, type LiveStoreSchema } from '@livestore/common/schema'
+import type { OpfsSourceNamespace } from '@livestore/sqlite-wasm/browser'
 import {
   decodeAccessHandlePoolFilename,
+  readOpfsSourceInventory,
   HEADER_OFFSET_DATA,
   type WebDatabaseMetadataOpfs,
 } from '@livestore/sqlite-wasm/browser'
+import { certifyOpfsSourceInventory } from '@livestore/sqlite-wasm/browser/internal-source'
 import { isDevEnv } from '@livestore/utils'
 import {
   Effect,
@@ -21,7 +27,7 @@ import { Opfs, type WebError } from '@livestore/utils/effect/browser'
 
 import type * as WorkerSchema from './worker-schema.ts'
 
-export class PersistedSqliteError extends Schema.TaggedError<PersistedSqliteError>(
+export class PersistedSqliteError extends Schema.TaggedError<PersistedSqliteError, { readonly brand: unique symbol }>(
   '~@livestore/adapter-web/PersistedSqliteError',
 )('PersistedSqliteError', {
   message: Schema.String,
@@ -42,6 +48,7 @@ export const readPersistedStateDbFromClientSession = Effect.fn(
     schema: LiveStoreSchema
     makeSqliteDb: (input: { _tag: 'in-memory' }) => ReturnType<MakeSqliteDb>
   }) {
+    yield* discoverPersistedSource({ storageOptions, storeId })
     const accessHandlePoolDirString = yield* sanitizeOpfsDir(storageOptions.directory, storeId)
 
     const accessHandlePoolDirHandle = yield* Opfs.getDirectoryHandleByPath(accessHandlePoolDirString)
@@ -98,7 +105,8 @@ export const readPersistedStateDbFromClientSession = Effect.fn(
           Effect.try({
             try: () => {
               db.import(snapshot)
-              return hasCompletedState(db)
+              // Cache bytes have no source authority; the leader validates them during admission.
+              return db.select(`SELECT id FROM ${SystemTables.REBUILD_META_TABLE} WHERE id = 1`).length === 1
             },
             catch: (cause) => new PersistedSqliteError({ message: 'Could not load persisted state snapshot', cause }),
           }).pipe(
@@ -156,6 +164,86 @@ export const sanitizeOpfsDir = Effect.fn('@livestore/adapter-web:sanitizeOpfsDir
   }
 
   return `${directory}@${liveStoreStorageFormatVersion}`
+})
+
+/** Discover before opening either database: pool creation would erase the distinction between absent and empty source. */
+export const discoverPersistedSource = Effect.fn('@livestore/adapter-web:discoverPersistedSource')(function* ({
+  storageOptions,
+  storeId,
+  namespace,
+  sourceOpenMode,
+}: {
+  storageOptions: WorkerSchema.StorageType
+  storeId: string
+  namespace?: OpfsSourceNamespace
+  sourceOpenMode?: 'create' | 'existing' | undefined
+}) {
+  const directory = yield* sanitizeOpfsDir(storageOptions.directory, storeId)
+  const certify = (sourceWasAbsent: boolean) =>
+    namespace === undefined
+      ? undefined
+      : certifyOpfsSourceInventory(namespace, directory, sourceWasAbsent)
+  if (namespace !== undefined && (namespace.directory !== directory || namespace.isHeld() === false)) {
+    return yield* Effect.die(new Error('OPFS discovery requires its exact live namespace authority'))
+  }
+  const storageBase = directory.slice(0, directory.lastIndexOf('@'))
+  const unreadableStorage = () =>
+    new LegacyStorageFormatError({
+      expectedFormatVersion: liveStoreStorageFormatVersion,
+      storageBase,
+      reason: 'Cannot prove source origin from unreadable OPFS storage',
+    })
+  const opfs = yield* Opfs.Opfs
+  const root = yield* opfs.getRootDirectoryHandle.pipe(Effect.mapError(unreadableStorage))
+  const entries = yield* opfs.values(root).pipe(Stream.runCollect, Effect.mapError(unreadableStorage))
+  // Refuse mixed roots too: an empty new root must not hide retained legacy source.
+  const other = entries.find(({ name }) => name !== directory && name.startsWith(storageBase + '@') &&
+    /^\d+$/.test(name.slice(storageBase.length + 1)))
+  if (other !== undefined) {
+    return yield* new LegacyStorageFormatError({
+      expectedFormatVersion: liveStoreStorageFormatVersion,
+      actualFormatVersion: Number(other.name.slice(storageBase.length + 1)),
+      storageBase,
+      reason: 'Legacy OPFS storage requires explicit migration before opening this store',
+    })
+  }
+  const exists = entries.some((entry) => entry.kind === 'directory' && entry.name === directory)
+  if (sourceOpenMode === 'existing' && !exists) return yield* unreadableStorage()
+  if (sourceOpenMode === 'create' && exists) return yield* unreadableStorage()
+  if (exists === false && namespace === undefined) return { sourceIsNew: true }
+  const current = yield* opfs
+    .getDirectoryHandle(root, directory, { create: !exists })
+    .pipe(Effect.mapError(unreadableStorage))
+  const { entries: currentEntries, filenames } = yield* readOpfsSourceInventory(current).pipe(
+    Effect.mapError(
+      () =>
+        new LegacyStorageFormatError({
+          expectedFormatVersion: liveStoreStorageFormatVersion,
+          storageBase,
+          reason: 'Cannot prove source origin from unreadable OPFS pool metadata',
+        }),
+    ),
+  )
+  const sourceIsNew = filenames.includes('/eventlog.db') === false
+  if (sourceIsNew && sourceOpenMode === 'existing') return yield* unreadableStorage()
+  if (filenames.filter((name) => name === '/eventlog.db').length > 1) return yield* unreadableStorage()
+  if (sourceIsNew === true && currentEntries.some((entry) => entry.kind === 'directory') === true) {
+    return yield* new LegacyStorageFormatError({
+      expectedFormatVersion: liveStoreStorageFormatVersion,
+      storageBase,
+      reason: 'Retained OPFS directories exist without the authoritative eventlog',
+    })
+  }
+  if (sourceIsNew === true && filenames.some((name) => name !== '') === true) {
+    return yield* new LegacyStorageFormatError({
+      expectedFormatVersion: liveStoreStorageFormatVersion,
+      storageBase,
+      reason: 'Retained database associations exist without the authoritative eventlog',
+    })
+  }
+  const inventory = certify(sourceIsNew)
+  return { sourceIsNew, ...(inventory === undefined ? {} : { inventory }) }
+
 })
 
 export const getStateDbFileName = (schema: LiveStoreSchema) => `${getStateDbBaseName(schema)}.db`

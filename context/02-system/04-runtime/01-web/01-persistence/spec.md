@@ -32,7 +32,7 @@ Old state-db files are archived/cleaned on leader boot
 ## Storage Probes and Fallback
 
 Two independent OPFS probes run (`checkOpfsAvailability`): the client
-session probes before deciding the fast path and the app-visible
+session probes before deciding the app-visible
 `storageMode`; the leader worker probes to decide actual DB backing and, on
 failure, creates in-memory databases plus a `bootStatus` warning with a
 `BootWarningReason` (`private-browsing` on `SecurityError`/
@@ -40,26 +40,19 @@ failure, creates in-memory databases plus a `bootStatus` warning with a
 risk is contracted at the parent level (`LS.SYS.RT-R16`,
 [../../.delta/DELTA-002-dual-storage-probes.md](../../.delta/DELTA-002-dual-storage-probes.md)).
 
-## Fast-Path Snapshot Read
+## Leader snapshot admission
 
-Unless disabled or OPFS is unavailable, a booting session reads the
-persisted state DB directly from OPFS
-(`readPersistedStateDbFromClientSession`) instead of requesting a
-`GetRecreateSnapshot` from the leader, and derives its initial leader head
-from `__livestore_state_head` rather than the eventlog. Both shared-worker and
-single-tab sessions import the snapshot into their in-memory database and require
-all state system tables plus the rebuild-completion row before using it. A read,
-import or completeness failure falls back to `GetRecreateSnapshot`, so partial
-rebuild state cannot become queryable through the fast path. The successful import
-is reused rather than copied into another database. See the
-[rebuild contract](../../../02-state/01-sqlite/02-schema-management/spec.md).
+The elected leader checks the stock rebuild marker and full event sequence,
+then validates retained rows and rollback records against in-memory replay.
+A raw OPFS copy cannot prove who owns it. The session imports a snapshot
+from the live leader with the pull queue already attached. Its admission
+expires with that owner and never enters either database.
 
-Rejected snapshot databases close before waiting for leader recovery. Accepted
-snapshot databases and leader fallback databases belong to the session scope.
-
-The completion check does not compare the snapshot's head or identity with the
-leader. That broader validation remains open under `LS.SYS.RT-R15` and
-[../../.delta/DELTA-001-fast-path-unvalidated.md](../../.delta/DELTA-001-fast-path-unvalidated.md).
+An application with an external allocation catalog must supply the opening
+mode under writer ownership. Creation is single use. Existing storage must
+contain the expected eventlog. Supported restore operations allocate a fresh
+namespace and switch only after quiescing old owners. Stock bytes cannot
+authenticate an out-of-band substitution of a coherent database pair.
 
 ## Identity Keys
 
