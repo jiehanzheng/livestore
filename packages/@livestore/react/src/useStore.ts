@@ -9,10 +9,6 @@ import { useClientDocument } from './useClientDocument.ts'
 import { useQuery } from './useQuery.ts'
 import { useSyncStatus } from './useSyncStatus.ts'
 
-// Weak identity keys follow actual store lifetimes, without keeping disposed cache entries alive.
-const observedLoads = new WeakSet<Promise<unknown>>()
-const resolvedLoads = new WeakMap<object, Promise<unknown>>()
-
 /**
  * Returns a store instance augmented with hooks (`store.useQuery()` and `store.useClientDocument()`) for reactive queries.
  *
@@ -67,36 +63,66 @@ export const useStore = <
 ): Store<TSchema, TContext> & ReactApi => {
   const storeRegistry = useStoreRegistry()
 
-  // Always consult the registry: cached options or storeId promises can outlive an evicted Store.
-  const storeOrPromise = storeRegistry.getOrLoadPromise(options)
-  let store: Store<TSchema, TContext>
-  if (storeOrPromise instanceof Promise) {
-    if (observedLoads.has(storeOrPromise) === false) {
-      observedLoads.add(storeOrPromise)
-      // Register before React.use subscribes. A normal promise-driven retry then sees the
-      // identity link and completes the same promise read, as React 19.3 requires.
-      void storeOrPromise.then(
-        (loaded) => {
-          resolvedLoads.set(loaded, storeOrPromise)
-        },
-        // The original rejection still reaches React; this observer must not create another unhandled rejection.
-        () => undefined,
-      )
-    }
-    store = React.use(storeOrPromise)
-  } else {
-    const observedLoad = resolvedLoads.get(storeOrPromise)
-    if (observedLoad !== undefined) React.use(observedLoad)
-    // Stores first encountered warm need no Promise. Previously suspended stores keep reading
-    // their original Promise; the registry's current Store remains the source of truth.
-    store = storeOrPromise
-  }
+  // Called on every render (intentionally not memoized): the registry is the source of truth
+  // for which Store is currently live.
+  const current = storeRegistry.getOrLoadPromise(options)
 
-  // Retain only from a committed render's effect; abandoned suspended attempts must not retain.
-  // Very short unusedCacheTime can expire between render and this effect (#916); zero TTL remains unqualified.
+  // `React.use` is called exactly once on every render, whether or not the store is loaded.
+  // When a suspended render is replayed, React assumes the same sequence of `use` calls: it
+  // assigns thenables to ordered slots and relies on `use` to switch back from the replay
+  // dispatcher. Skipping the call once the registry has become synchronous would hand the
+  // store's slot to a later `use` in the same component and run later hooks under the wrong
+  // dispatcher. A loaded store is passed as an already-fulfilled thenable, which React reads
+  // synchronously, so mounted renders never suspend and transitions stay committable.
+  const used = React.use(current instanceof Promise ? trackLoading(current) : fulfilledThenable(current))
+  // On replay React returns the first attempt's thenable result; a store the registry
+  // currently has always wins over it.
+  const store = current instanceof Promise ? used : current
+
+  // Retain only after the suspension point, once this render has obtained the store.
+  //
+  // retain() is called in useEffect (after render), while getOrLoadPromise() is called during
+  // render. This creates a timing gap where with very short unusedCacheTime values (e.g., 0),
+  // the store could theoretically be disposed before the effect fires. In practice, this is not
+  // an issue with the default 60s cache time, but it becomes an issue when `unusedCacheTime` is
+  // configured to values less than ~100ms.
+  // See https://github.com/livestorejs/livestore/issues/916
   React.useEffect(() => storeRegistry.retain(options), [storeRegistry, options])
 
   return withReactApi(store)
+}
+
+/**
+ * One stable thenable per loaded value, with the `status`/`value` fields of React's thenable
+ * convention set, so `React.use` reads the value without suspending.
+ */
+const fulfilledThenables = new WeakMap<object, PromiseLike<unknown>>()
+const trackedLoading = new WeakSet<Promise<unknown>>()
+
+const fulfilledThenable = <T extends object>(value: T): PromiseLike<T> => {
+  const cached = fulfilledThenables.get(value)
+  if (cached !== undefined) return cached as PromiseLike<T>
+  const thenable = Object.assign(Promise.resolve(value), { status: 'fulfilled' as const, value })
+  fulfilledThenables.set(value, thenable)
+  return thenable
+}
+
+/**
+ * Makes a loading promise the thenable of the value it resolves to. A replayed render finds the
+ * store loaded and must hand React the identical thenable it suspended on: React warns about an
+ * uncached promise when a different one shows up in the same `use` slot.
+ */
+const trackLoading = <T extends object>(promise: Promise<T>): Promise<T> => {
+  if (trackedLoading.has(promise) === false) {
+    trackedLoading.add(promise)
+    promise.then(
+      (value) => {
+        fulfilledThenables.set(value, Object.assign(promise, { status: 'fulfilled' as const, value }))
+      },
+      () => {},
+    )
+  }
+  return promise
 }
 
 /**

@@ -10,7 +10,10 @@ const bindings = new WeakMap<OpfsSourceAssociation, Binding>()
 /** Records only the completed VFS association write, never a free pool or directory observation. */
 export class OpfsSourceAssociations {
   readonly #pending = new Map<string, OpfsSourceAssociation>()
-  constructor(readonly directory: string) {}
+  readonly directory: string
+  constructor(directory: string) {
+    this.directory = directory
+  }
 
   record(path: string, isHeld: () => boolean): void {
     const receipt: OpfsSourceAssociation = Object.freeze({ [associationBrand]: true as const })

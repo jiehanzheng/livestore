@@ -194,14 +194,23 @@ export interface ClosedAdoptionReceipt {
 }
 export class SourceMaintenanceError extends Error {
   readonly _tag = 'SourceMaintenanceError'
+  readonly code: string
+  override readonly cause: unknown
+  readonly commitStatus: 'not-started' | 'unknown' | 'committed'
+  /** Actual SDK resource scope result, independent of mutation/commit status. */
+  readonly closure: 'joined' | 'unknown'
+
   constructor(
-    readonly code: string,
-    override readonly cause: unknown,
-    readonly commitStatus: 'not-started' | 'unknown' | 'committed' = 'not-started',
-    /** Actual SDK resource scope result, independent of mutation/commit status. */
-    readonly closure: 'joined' | 'unknown' = 'unknown',
+    code: string,
+    cause: unknown,
+    commitStatus: SourceMaintenanceError['commitStatus'] = 'not-started',
+    closure: SourceMaintenanceError['closure'] = 'unknown',
   ) {
     super(`SOURCE maintenance ${code}`)
+    this.code = code
+    this.cause = cause
+    this.commitStatus = commitStatus
+    this.closure = closure
   }
 }
 
