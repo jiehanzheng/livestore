@@ -5,7 +5,7 @@ description: The lightweight setup for TypeScript-heavy LiveStore contributions.
 
 Minimal Setup covers most TypeScript changes, stable core unit tests,
 representative Vite and local Wrangler builds, and docs source checks. Use the
-[Full Setup (Nix + devenv)](./full-setup/) when your work needs browsers,
+[Full Setup (Nix + devenv)](/sustainable-open-source/contributing/full-setup/) when your work needs browsers,
 generated sources, a SQLite distribution rebuild, releases, infrastructure, or
 final repository-wide validation.
 

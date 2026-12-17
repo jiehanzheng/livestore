@@ -6,7 +6,7 @@ sidebar:
 
 ## Native Tauri adapter
 
-While LiveStore doesn't yet support a native Tauri adapter (see [this issue](https://github.com/livestorejs/livestore/issues/125) for more details), you can already use the [web adapter](./web-adapter.md) with Tauri.
+While LiveStore doesn't yet support a native Tauri adapter (see [this issue](https://github.com/livestorejs/livestore/issues/125) for more details), you can already use the [web adapter](/platform-adapters/web-adapter/) with Tauri.
 
 The goal of the native Tauri adapter is for LiveStore to leverage native platform APIs and capabilities including:
 

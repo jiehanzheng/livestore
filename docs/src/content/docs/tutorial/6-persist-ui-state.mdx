@@ -158,7 +158,7 @@ With LiveStore, you can persist the state of the currently active tab across bro
 
 ## Update the LiveStore schema with a client document
 
-In your `schema.ts` file, add another table definition to the `tables` object. This time, it won't be of type `State.SQLite.table` though, but rather use LiveStore's special [`clientDocument`](/api/livestore/livestore/namespaces/state/namespaces/sqlite/variables/clientdocument/) type for this:
+In your `schema.ts` file, add another table definition to the `tables` object. This time, it won't be of type `State.SQLite.table` though, but rather use LiveStore's special [`clientDocument`](https://github.com/livestorejs/livestore/blob/2732e8a36a1e571fd47b88374331a03db9174005/packages/@livestore/common/src/schema/state/sqlite/client-document-def.ts#L38) type for this:
 
 ```diff title="src/livestore/schema.ts" lang="ts"
 +import { Events, makeSchema, Schema, State, SessionIdSymbol } from '@livestore/livestore'
