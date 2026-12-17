@@ -22,9 +22,11 @@ export const makeSqliteDb = <
 >({
   sqlite3,
   metadata,
+  onCreated,
 }: {
   sqlite3: SQLiteAPI
   metadata: TMetadata
+  onCreated?: (db: SqliteDb<TMetadata>) => void
 }): SqliteDb<TMetadata> => {
   const preparedStmts: PreparedStatement[] = []
   const { dbPointer } = metadata
@@ -195,19 +197,17 @@ export const makeSqliteDb = <
         }
 
         const tmpDb = makeInMemoryDb(sqlite3)
-        // TODO find a way to do this more efficiently with sqlite to avoid either of the deserialize + backup call
-        // Maybe this can be done via the VFS API
-        const rcDeserialize = sqlite3.deserialize(
-          tmpDb.dbPointer,
-          'main',
-          source,
-          source.length,
-          source.length,
-          FREE_ON_CLOSE | RESIZEABLE,
-        )
-        ensureSuccess(rcDeserialize, 'sqlite3.deserialize')
-
         try {
+          // The temporary connection is owned even if deserialization fails before backup starts.
+          const rcDeserialize = sqlite3.deserialize(
+            tmpDb.dbPointer,
+            'main',
+            source,
+            source.length,
+            source.length,
+            FREE_ON_CLOSE | RESIZEABLE,
+          )
+          ensureSuccess(rcDeserialize, 'sqlite3.deserialize')
           const rcBackup = sqlite3.backup(dbPointer, 'main', tmpDb.dbPointer, 'main')
           ensureSuccess(rcBackup, 'sqlite3.backup')
         } finally {
@@ -274,6 +274,8 @@ export const makeSqliteDb = <
     },
   } satisfies SqliteDb<TMetadata>
 
+  // Ownership must be published before user configuration can fail.
+  onCreated?.(sqliteDb)
   metadata.configureDb(sqliteDb)
 
   return sqliteDb

@@ -12,6 +12,8 @@ import type { PreparedBindValues } from './util.ts'
  */
 export interface SqliteDb<TReq = any, TMetadata extends TReq = TReq> {
   _tag: 'SqliteDb'
+  /** The same capability instance must own native SOURCE and WASM-backed STATE on a shared host. */
+  transactionHost?: SqliteTransactionHost
   metadata: TMetadata
   /** Debug information (currently not persisted and only available at runtime) */
   debug: SqliteDebugInfo
@@ -34,6 +36,14 @@ export interface SqliteDb<TReq = any, TMetadata extends TReq = TReq> {
   makeChangeset: (data: Uint8Array<ArrayBuffer>) => SqliteDbChangeset
 }
 
+export interface SqliteTransactionHost {
+  readonly sourceNamespace: 'durable-object'
+  /** True only in this host's active owning callback fiber; inherited child contexts confer no ownership. */
+  readonly inTransaction: Effect.Effect<boolean>
+  /** Resolves only after host commit and durability confirmation; failure must settle before returning. */
+  runTransaction<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | SqliteError, R>
+}
+
 export type SqliteDebugInfo = { head: EventSequenceNumber.Client.Composite }
 
 // TODO refactor this helper type. It's quite cumbersome to use and should be revisited.
@@ -48,6 +58,9 @@ export type MakeSqliteDb<
 >(
   input: TInput,
 ) => Effect.Effect<SqliteDb<TReq, Extract<TMetadata, { _tag: TInput['_tag'] }>>, SqliteError | UnknownError, R>
+
+/** Persistent state/source layers own disk databases; derived scratch construction needs only memory. */
+export type MakeInMemorySqliteDb = (input: { _tag: 'in-memory' }) => ReturnType<MakeSqliteDb>
 
 export interface PreparedStatement {
   execute(bindValues: PreparedBindValues | undefined, options?: { onRowsChanged?: (rowsChanged: number) => void }): void
