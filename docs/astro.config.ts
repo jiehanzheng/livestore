@@ -111,6 +111,9 @@ const domain =
 const site = `https://${domain}`
 
 // https://astro.build/config
+// Mermaid uses Playwright, which otherwise ignores the Chrome path supplied for tldraw.
+const diagramBrowser = process.env.PUPPETEER_EXECUTABLE_PATH
+
 export default defineConfig({
   site,
   output: 'static',
@@ -470,7 +473,14 @@ export default defineConfig({
       remarkCustomHeaderId,
     ],
     rehypePlugins: [
-      [rehypeMermaid, { strategy: 'img-svg', dark: true }],
+      [
+        rehypeMermaid,
+        {
+          strategy: 'img-svg',
+          dark: true,
+          ...(diagramBrowser ? { launchOptions: { executablePath: diagramBrowser } } : {}),
+        },
+      ],
       [rehypeExternalLinks, { internalDomains: ['livestore.dev', 'localhost'] }],
     ],
   },
