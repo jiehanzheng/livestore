@@ -54,6 +54,8 @@ test('selection rejects traversal, external and local symlinks',t=>{
  const dir=scratch(t)
  fs.writeFileSync(dir+'/data','fixture')
  fs.symlinkSync('data',dir+'/alias')
- fs.symlinkSync('../artifact-checksums.txt',dir+'/escape')
- for(const p of ['alias','escape','../artifact-checksums.txt','/tmp'])assert.throws(()=>fileVector(dir,[p]),/regular files|escapes owner|Escaped payload|relative payload/)
+ const outside=scratch(t)+'/external'
+ fs.writeFileSync(outside,'external fixture')
+ fs.symlinkSync('../'+outside,dir+'/escape')
+ for(const p of ['alias','escape','../'+outside,'/tmp'])assert.throws(()=>fileVector(dir,[p]),/regular files|escapes owner|Escaped payload|relative payload/)
 })
