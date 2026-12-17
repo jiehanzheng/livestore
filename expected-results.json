@@ -1,0 +1,61 @@
+{
+  "suites": {
+    "adapter-expo.json": {
+      "passed": 6,
+      "skipped": [],
+      "sha256": "901a38222ad4cd30701959faa1b29a7ec7ee3a04af478976d2261c5b2a5fbd20"
+    },
+    "adapter-node.json": {
+      "passed": 46,
+      "skipped": [],
+      "sha256": "31ff48e28b90486c73c57dca88ccaf2f3914a52e7c92335f9c2f9bd747358d1c"
+    },
+    "adapter-web.json": {
+      "passed": 24,
+      "skipped": [],
+      "sha256": "35f6f5fa71dcfc19c6cba9581386389587ef555112fbdefbc0ccc90f706e3620"
+    },
+    "common.json": {
+      "passed": 304,
+      "skipped": [],
+      "sha256": "5a230c6685cee1d1553070157762dd3a8c18be3829aaab7fe10db9f08acd421f"
+    },
+    "livestore.json": {
+      "passed": 121,
+      "skipped": [
+        "StoreRegistry time-dependent (using TestClock) keeps the longest unusedCacheTime seen for a store when options vary across calls"
+      ],
+      "sha256": "1086af70593e1f61101676acbe809d8f84ab36d193077f981cddce6465cf7f35"
+    },
+    "react.json": {
+      "passed": 71,
+      "skipped": [
+        "experimental useStore should load store with unusedCacheTime set to 0"
+      ],
+      "sha256": "b73c18f511a60ce45f4ceadf8f6574e4441e00b7690a8ca88eb82693df62aff9"
+    },
+    "recovery.json": {
+      "passed": 18,
+      "skipped": [],
+      "sha256": "bbf55de2b4414690c0677c9d37a41a5195a5625607930890042c4e73e7c9bda6"
+    },
+    "sqlite-wasm.json": {
+      "passed": 65,
+      "skipped": [],
+      "sha256": "abb8de711d14b9c0e7d4fbc36ba65997862a3aa84654893759dffa9166310582"
+    },
+    "webmesh.json": {
+      "passed": 38,
+      "skipped": [],
+      "sha256": "abf8c04288d79291e353c31c9c6549bf403cc0c8f87870833ddb24d4a0ae3813"
+    }
+  },
+  "shared": {
+    "nodes": 171,
+    "sha256": "7e07a9668f41bdaeaa4801a29e0f002260b37a6b6d2238a033ec77250cfb7f48"
+  },
+  "platform": {
+    "nodes": 589,
+    "sha256": "efbae501f211836e6572e9ee322cf2981d91017fead9b6875d2f5a3e55c4cade"
+  }
+}

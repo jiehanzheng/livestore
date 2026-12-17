@@ -1,40 +1,30 @@
-# Verify LiveStore 397e4b21
+# Independent SDK verification
 
-This recipe is for the local SDK candidate. It does not publish or attest a release. Two Git bundles suffice for source and verification. No prior working tree, Genie, global Bun or pnpm, simulator, browser or app checkout is required.
+This producer verifies a local candidate and writes a deterministic receipt. No publication, generator installation, global tool changes, browser or prior checkout are required.
 
-## Prerequisites
+## Run
 
-Use a fresh, writable development scratch directory outside a Git or JS workspace, with at least 4 GiB spare for a warm package store. Allow additional space for a cold cache. The verified host was macOS arm64 with Git 2.54.0, Python 3.15.2 (tarfile extraction filters required), bootstrap Node 26.13.1 and npm 11.20.0, a POSIX shell, tar and shasum. Use a normal case-preserving filesystem with symlink support. The recipe uses npm registry access and the pnpm content store. It is not an offline package mirror. npm must permit the pinned node, bun and pnpm installer scripts and platform-specific optional binaries. npm 11 reported install-script warnings but ran these installers. No global configuration changes are necessary.
-
-Place sdk-inputs.bundle and sdk-verifier.bundle together in a directory and run these commands from there after verifying their SHA-256 checksums against the separate handoff. The inputs bundle contains full history for both required tips. Keep it local.
+Place reviewed-inputs.bundle and reviewed-verifier.bundle together. Verify their external SHA-256 pins before executing either. From that directory run the following with a fresh writable location outside any JS workspace.
 
 ```sh
 set -eu
 inputs=$PWD
-work=$(mktemp -d /private/tmp/livestore-397e4b21.XXXXXXXX)
+work=$(mktemp -d /private/tmp/livestore-review.XXXXXXXX)
 mkdir "$work/temp_nocommit"
 printf '*\n' > "$work/temp_nocommit/.gitignore"
 cd "$work/temp_nocommit"
-git clone --branch verify-sdk "$inputs/sdk-verifier.bundle" verifier
-git -C verifier archive HEAD > recipe.tar
-tar -xf recipe.tar
-sh verify.sh "$inputs/sdk-inputs.bundle" > verification.log 2>&1
-printf 'Verified SDK at %s/verified/stable-sdk\n' "$PWD"
+git clone --branch verify-sdk "$inputs/reviewed-verifier.bundle" verifier
+sh verifier/verify.sh "$inputs/reviewed-inputs.bundle" run > verification.log 2>&1
+shasum -a 256 run/receipt.json run/verified/stable-sdk/candidate-artifact-inventory.json
+printf 'Verified export at %s/run/verified/stable-sdk\n' "$PWD"
 ```
 
-Use a new work directory for every build. If the command fails, inspect verification.log. The inventory is written before the boundary and runtime checks, so require a successful exit from the entire script. The source must remain clean, including ignored files. The separate temporary Git snapshot has local placeholder author metadata. No global Git identity is required.
+Use macOS arm64 with Git, Python supporting tarfile data filters, Node and npm, a POSIX shell, tar and shasum. Tested with Git 2.54.0, Python 3.15.2, bootstrap Node 26.13.1 and npm 11.20.0. Allow 4 GiB plus dependency caches, normal symlinks and hard links, npm registry access, platform binaries and installation scripts for node, bun and pnpm. Two npm ci installs bootstrap the exact versions in policy.json. SDK dependencies use separate frozen pnpm lockfiles. The package store can be reused.
 
-## Inputs and outputs
+The input bundle contains both SDK history and the required non-ancestor adapter, exporter and test source under sdk-retained-input. The producer checks the bundle, revisions, clean checkout, whitespace, tool versions, builds, adapter callers, public exports, runtime tests and resolved dependency graphs. Seven packaging tests cover real payload bytes and modes, path containment, symlink rejection, changed inputs, HEAD drift, repeat output and cleanup. The original SDK packer writes an inventory before testing. Only accept a successful process with the expected receipt and externally pinned inventory. Use a new output directory after any failure.
 
-- SDK source 397e4b210e1870d6a6ba190511d609d915c514b2 descends from 2732e8a36a1e571fd47b88374331a03db9174005. The pinned non-ancestor 3f34c39a141740b982592164f55e7a712da56319 provides adapter implementations, regression tests, pack selection and the writer. A single-branch SDK checkout alone is insufficient.
-- The two committed npm locks bootstrap Node 24.22.3, Bun 1.3.13, pnpm 12.15.0 for the stable build and pnpm 12.16.0 for the isolated adapters and export. The PNPM_STOCK and PNPM_PLATFORM variables must point to absolute executable paths in distinct bin directories. build.py prepends their parent directories to PATH. Both workspaces install with frozen lockfiles and compile with TypeScript 7.0.2.
-- The SDK build invokes its committed boundary.mjs and 116 Vitest cases across the two source commits. Expect 204 checked modules, four allowed adapter callers, then 18 recovery and replay, 46 store, 46 Node and six Expo tests. The seven additional packaging controls live in this verifier, separately from the SDK SHA. They verify all file bytes, modes, package hashes, inventory, source seal, fresh output, refusal to replace output, stale metadata and HEAD, cleanup and invalid paths.
-- The 12 packages under verified/stable-sdk/packages contain 2,267 files. Inventory SHA-256 must equal 4fde840f201db2e97257d1cf33adaf0efeb6350af414e3d82417cbb687d69ea3. Directory identity is b3518ea18db56da4cc2a973c88b553b788a67c10a715d14ca5aa3d045953591d. Source seal is abcb795576eacbb42728dc4c91f1e6026044ca08bd2b854aa5d3e32562333e48.
+## Review and upgrades
 
-## Release boundary
+policy.json pins the reviewed input and inventory. expected-results.json pins normalized test identities, statuses, exact skips and installed graphs. The suite totals include the original 116 focused cases. Do not add those twice. To qualify another revision, inspect the changes to source, package bytes, test results and dependencies independently before revising either pin. Run twice from clean inputs and compare receipts and exports.
 
-This independently pins the output of the isolated packer. It does not create a reviewed producer or release receipt. The shared-worker mixed-build gate and app production acceptance are owned by the main chat. The maintained demos and docs are a separate dependency cohort. Their journeys are not covered by these 116 tests.
-
-For a generator-independent release, review and approve this separate recipe and its two source pins as the supported producer. Bind the trusted recipe, tools, locks, source revisions, consumer graph, successful test evidence and exact payload to an independently verified receipt. Verify in a second clean checkout, prevent promotion on any failed check and retain the existing API, integrity, recovery and consumer checks. Archive the required non-ancestor or pin it under an enduring ref. Keep the legacy staging pipeline separate. Its 15 descriptor-dependent tests exercise a different reviewed patch and receipt path. They cannot be counted as passing or replaced by a fabricated tools.json.
-
-Resolve the remaining test-policy differences explicitly. Stock fingerprint pins conflict with the fork's retained state contract. Eleven telemetry snapshots differ in span ordering. Keep the prior reviewed fingerprint coverage and validate order-insensitive trace content where concurrency permits it. The stock expectations remain in the immutable SDK source. Any change to that source requires a new seal and fresh review. The current SDK also has a trailing blank line in scripts/maintained-sdk/platform/pnpm-workspace.yaml reported by git diff --check. No publication is authorized.
+The receipt binds the verifier Git revision, input revisions, tool versions, locks, inventory, source seal, package identity, tests and graphs. It is unsigned evidence for this producer. A trusted reviewer must verify the producer bundle and resulting receipt. It does not grant legacy reviewed-patch authority or attest app acceptance, demo journeys, publication or deployment. The platform workspace uses separate adapter inputs. Webmesh ownership and mixed-build acceptance remain app-level checks.
