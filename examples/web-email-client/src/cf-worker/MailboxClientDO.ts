@@ -10,10 +10,17 @@ import type { Env } from './shared.ts'
 
 export class MailboxClientDO extends DurableObject<Env> implements ClientDoWithRpcCallback {
   private store!: Store<typeof mailboxSchema>
-  private hasStore = false
+  private opening?: Promise<void>
 
   async initialize({ storeId }: { storeId: string }) {
-    if (this.hasStore === true) return
+    this.opening ??= this.open(storeId).catch((error) => {
+      this.opening = undefined
+      throw error
+    })
+    await this.opening
+  }
+
+  private async open(storeId: string) {
 
     this.store = await createStoreDoPromise<typeof mailboxSchema, Env>({
       schema: mailboxSchema,
@@ -28,7 +35,6 @@ export class MailboxClientDO extends DurableObject<Env> implements ClientDoWithR
       getSyncBackendStub: () => this.env.SYNC_BACKEND_DO.getByName(storeId),
       livePull: true,
     })
-    this.hasStore = true
 
     // Check if seeding has already been done by looking for system labels
     const existingLabelCount = this.store.query(mailboxTables.labels.count())
@@ -46,6 +52,14 @@ export class MailboxClientDO extends DurableObject<Env> implements ClientDoWithR
     await threadDoStub.initialize({ threadId, inboxLabelId })
   }
 
+  async projection(threadId: string) {
+    await this.initialize({ storeId: 'mailbox-root' })
+    return {
+      published: this.store.query(mailboxTables.threadIndex.where({ id: threadId })).length > 0,
+      labels: this.store.query(mailboxTables.threadLabels.where({ threadId })),
+    }
+  }
+
   async addThread({
     id,
     subject,
@@ -58,7 +72,9 @@ export class MailboxClientDO extends DurableObject<Env> implements ClientDoWithR
     createdAt: Date
   }) {
     try {
-      if (this.hasStore === false) throw new Error('Store not initialized. Call initialize() first.')
+      await this.initialize({ storeId: 'mailbox-root' })
+
+      if (this.store.query(mailboxTables.threadIndex.where({ id })).length > 0) return
 
       // Commit the thread creation event to Mailbox store
       // The materializer will automatically update threadIndex table
@@ -80,9 +96,10 @@ export class MailboxClientDO extends DurableObject<Env> implements ClientDoWithR
 
   async applyThreadLabel({ threadId, labelId, appliedAt }: { threadId: string; labelId: string; appliedAt: Date }) {
     try {
-      if (this.hasStore === false) throw new Error('Store not initialized. Call initialize() first.')
+      await this.initialize({ storeId: 'mailbox-root' })
 
       // Commit event - materializer will update threadLabels AND increment count
+      if (this.store.query(mailboxTables.threadLabels.where({ threadId, labelId })).length > 0) return
       this.store.commit(
         mailboxEvents.threadLabelApplied({
           threadId,
@@ -100,7 +117,9 @@ export class MailboxClientDO extends DurableObject<Env> implements ClientDoWithR
 
   async removeThreadLabel({ threadId, labelId, removedAt }: { threadId: string; labelId: string; removedAt: Date }) {
     try {
-      if (this.hasStore === false) throw new Error('Store not initialized. Call initialize() first.')
+      await this.initialize({ storeId: 'mailbox-root' })
+
+      if (this.store.query(mailboxTables.threadLabels.where({ threadId, labelId })).length === 0) return
 
       // Commit event - materializer will remove from threadLabels AND decrement count
       this.store.commit(
@@ -118,8 +137,11 @@ export class MailboxClientDO extends DurableObject<Env> implements ClientDoWithR
     }
   }
 
-  async syncUpdateRpc(payload: Uint8Array<ArrayBuffer>) {
-    // Make sure to wake up the store before processing the sync update
+  async syncUpdateRpc(payload: Uint8Array<ArrayBuffer>, storeId: string) {
+    // A cold open pulls the committed change. Its new RPC stream can reuse the
+    // old request number, so forwarding the stale callback would deliver it twice.
+    if (this.opening === undefined) return this.initialize({ storeId })
+    await this.opening
     await handleSyncUpdateRpc(this.ctx, payload)
   }
 }

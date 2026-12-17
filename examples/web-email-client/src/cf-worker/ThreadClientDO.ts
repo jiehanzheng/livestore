@@ -11,9 +11,7 @@ import type { Env } from './shared.ts'
 // Scoped by storeId
 export class ThreadClientDO extends DurableObject<Env> implements ClientDoWithRpcCallback {
   private store!: Store<typeof threadSchema>
-  private hasStore = false
-  private threadLabelsSubscription: (() => void) | undefined
-  private threadSubscription: (() => void) | undefined
+  private opening?: Promise<void>
   private previousLabels: ReadonlyArray<{
     readonly threadId: string
     readonly labelId: string
@@ -22,9 +20,26 @@ export class ThreadClientDO extends DurableObject<Env> implements ClientDoWithRp
   private threadPublished = false // track if we've published the thread creation event
 
   async initialize({ threadId, inboxLabelId }: { threadId: string; inboxLabelId: string }) {
-    if (this.hasStore === true) return
+    await this.ensureOpen(`thread-${threadId}`, inboxLabelId)
+  }
 
-    const storeId = `thread-${threadId}`
+  private async ensureOpen(storeId: string, inboxLabelId?: string) {
+    this.opening ??= this.open(storeId, inboxLabelId).catch((error) => {
+      this.opening = undefined
+      throw error
+    })
+    await this.opening
+  }
+
+  private async open(storeId: string, inboxLabelId?: string) {
+    const threadId = storeId.slice('thread-'.length)
+    // After eviction, initial sync may already include the change that woke us.
+    // Compare against the mailbox projection so removals are visible too.
+    if (inboxLabelId === undefined) {
+      const projection = await this.env.MAILBOX_CLIENT_DO.getByName('mailbox-root').projection(threadId)
+      this.previousLabels = projection.labels
+      this.threadPublished = projection.published
+    }
 
     this.store = await createStoreDoPromise<typeof threadSchema, Env>({
       schema: threadSchema,
@@ -39,31 +54,15 @@ export class ThreadClientDO extends DurableObject<Env> implements ClientDoWithRp
       getSyncBackendStub: () => this.env.SYNC_BACKEND_DO.getByName(storeId),
       livePull: true,
     })
-    this.hasStore = true
-
-    // Check if seeding has already been done by looking for existing threads
-    const existingThreadCount = this.store.query(threadTables.thread.count())
-
-    if (existingThreadCount > 0) {
-      console.log('📧 Thread store already seeded with', existingThreadCount, 'thread')
-      await this.subscribeToStore()
-      return
+    if (inboxLabelId !== undefined && this.store.query(threadTables.thread.count()) === 0) {
+      seedThread({ store: this.store, threadId, inboxLabelId })
     }
 
-    seedThread({ store: this.store, threadId, inboxLabelId })
-    await this.subscribeToStore()
-  }
-
-  private async subscribeToStore() {
-    if (this.threadLabelsSubscription !== undefined || this.threadSubscription !== undefined) return
-
-    if (this.hasStore === false) throw new Error('Store not initialized. Call initialize() first.')
-
     // Subscribe to threadLabels table changes to detect label applications/removals
-    this.threadLabelsSubscription = this.store.subscribe(threadTables.threadLabels, this.publishLabelChanges)
+    this.store.subscribe(threadTables.threadLabels, this.publishLabelChanges)
 
     // Subscribe to thread table changes to detect new threads
-    this.threadSubscription = this.store.subscribe(threadTables.thread, this.publishThreadCreated)
+    this.store.subscribe(threadTables.thread, this.publishThreadCreated)
   }
 
   private publishLabelChanges = async (
@@ -140,14 +139,11 @@ export class ThreadClientDO extends DurableObject<Env> implements ClientDoWithRp
     }
   }
 
-  alarm(): void | Promise<void> {
-    // Re-initialize subscriptions after potential hibernation
-    return this.subscribeToStore()
-  }
-
-  async syncUpdateRpc(payload: Uint8Array<ArrayBuffer>) {
-    // Make sure to wake up the store before processing the sync update
-    await this.subscribeToStore()
+  async syncUpdateRpc(payload: Uint8Array<ArrayBuffer>, storeId: string) {
+    // A cold open pulls the committed change. Its new RPC stream can reuse the
+    // old request number, so forwarding the stale callback would deliver it twice.
+    if (this.opening === undefined) return this.ensureOpen(storeId)
+    await this.opening
     await handleSyncUpdateRpc(this.ctx, payload)
   }
 }
