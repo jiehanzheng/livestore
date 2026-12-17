@@ -100,7 +100,20 @@ extract(retained, ['tests/package-common/src/' + p for p in [
 shutil.copy2(here / 'fixture.ts', assembly / 'tests/package-common/src/leader-thread/fixture.ts')
 run(assembly, 'pnpm', '--filter', '@local/tests-package-common...', 'install', '--frozen-lockfile')
 vitest = ['node', 'node_modules/vitest/vitest.mjs', 'run']
-run(assembly, *vitest, '--root', 'tests/package-common', 'persistence-recovery', 'query-dependent-replay')
-run(assembly, *vitest, '--config', prefix + 'livestore/vitest.config.ts', 'store-commit', 'store-shutdown')
+
+# Keep verification-only sources outside package selection and TypeScript emit.
+extract(retained, [prefix + 'adapter-web/src/web-worker/shared-worker/' + name + '.test.ts'
+                   for name in ['leader-generations', 'leader-generations-rpc', 'write-admission',
+                                'write-admission-wire']], assembly)
+reports = root / 'reports'
+reports.mkdir()
+
+def suite(folder, name, *args):
+    run(folder, *vitest, '--reporter=default', '--reporter=json',
+        '--outputFile.json=' + str(reports / (name + '.json')), *args)
+
+suite(assembly, 'recovery', '--root', 'tests/package-common', 'persistence-recovery', 'query-dependent-replay')
+for name in ['common', 'livestore', 'react', 'adapter-web', 'sqlite-wasm', 'webmesh']:
+    suite(assembly, name, '--config', prefix + name + '/vitest.config.ts')
 for name in ['adapter-node', 'adapter-expo']:
-    run(platform, *vitest, '--config', prefix + name + '/vitest.config.ts', 'source-maintenance')
+    suite(platform, name, '--config', prefix + name + '/vitest.config.ts', 'source-maintenance')
