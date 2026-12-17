@@ -1,0 +1,56 @@
+{
+  "name": "@livestore/adapter-expo",
+  "version": "0.5.1",
+  "type": "module",
+  "sideEffects": false,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/livestorejs/livestore.git"
+  },
+  "exports": {
+    ".": "./src/mod.ts",
+    "./source-maintenance": "./src/source-maintenance.ts"
+  },
+  "files": [
+    "dist",
+    "package.json",
+    "src",
+    "!**/*.tsbuildinfo"
+  ],
+  "dependencies": {
+    "@livestore/common": "workspace:^",
+    "@livestore/utils": "workspace:^"
+  },
+  "devDependencies": {
+    "@livestore/livestore": "workspace:^",
+    "expo": "58.0.26",
+    "expo-file-system": "58.0.14",
+    "expo-sqlite": "58.0.18",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "react-native": "0.88.1",
+    "vitest": "4.1.9"
+  },
+  "peerDependencies": {
+    "@effect/opentelemetry": "^4.1.4",
+    "@effect/platform-browser": "^4.1.4",
+    "@effect/platform-bun": "^4.1.4",
+    "@effect/platform-node": "^4.1.4",
+    "@effect/platform-node-shared": "^4.1.4",
+    "@effect/vitest": "^4.1.4",
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/resources": "^2.2.0",
+    "@standard-schema/spec": "^1.1.0",
+    "effect": "^4.1.4",
+    "expo-file-system": "^58.0.14",
+    "expo-sqlite": "^58.0.18"
+  },
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": "./dist/mod.js",
+      "./source-maintenance": "./dist/source-maintenance.js"
+    }
+  }
+}
