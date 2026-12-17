@@ -26,20 +26,6 @@ const buildSimplifiedRootSpans = (
     }
   })
 
-  // The exporter reports completion order. A scoped pull can finish before an
-  // asynchronous push during shutdown. Only these concurrent boot siblings
-  // lack a causal ordering, so preserve every other span's order and attributes.
-  for (const { span, children } of spansMap.values()) {
-    if (
-      span.name === 'client-session-sync-processor:boot' &&
-      children.length === 2 &&
-      children[0]?.span.name === 'client-session-sync-processor:pull' &&
-      children[1]?.span.name === '@livestore/common:LeaderSyncProcessor:push'
-    ) {
-      children.reverse()
-    }
-  }
-
   const rootSpanDataList = spans.filter((_) => _.name === rootSpanName)
   if (rootSpanDataList.length === 0) {
     throw new Error(
@@ -53,6 +39,7 @@ const buildSimplifiedRootSpans = (
       attributes: mapAttributesfn(span.span.attributes),
       children: span.children
         .filter((_) => _.span.name !== 'createStore:makeAdapter')
+        // .sort((a, b) => compareHrTime(a.span.startTime, b.span.startTime))
         .map(simplifySpanRec),
     })
 
