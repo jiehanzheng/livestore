@@ -26,7 +26,7 @@ export type Admission =
   | { readonly _tag: 'StaleSnapshot'; readonly provenance: Provenance; readonly snapshot: Uint8Array<ArrayBuffer> }
 
 export type OpenSessionFrame =
-  | (Admission & { readonly migrationsReport: MigrationsReport })
+  | (Admission & { readonly migrationsReport: MigrationsReport; readonly persisted?: true | undefined })
   | { readonly _tag: 'Pull'; readonly item: typeof PullItem.Type }
 
 // Disk images carry no serving authority. A leader admits each in-memory session after importing its snapshot.
