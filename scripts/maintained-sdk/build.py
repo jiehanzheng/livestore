@@ -53,7 +53,7 @@ for pattern in ['packages/*/*/package.json', 'tests/*/package.json', 'examples/*
         relative = source.relative_to(repo)
         if relative.parent.name not in extensions:
             copy(source, assembly / relative)
-for name in shared:
+for name in [*shared, 'sync-cf']:
     folder = Path(prefix) / name
     for item in ['src', 'test', 'tsconfig.json', 'vitest.config.ts', 'LICENSE', 'README.md', 'dist']:
         if item == 'dist' and name != 'wa-sqlite':
@@ -96,9 +96,9 @@ for file in sorted(root.rglob('*')):
         digest.update(file.relative_to(root).as_posix().encode() + b'\0' + hashlib.sha256(file.read_bytes()).digest())
 (root / 'source.sha256').write_text(digest.hexdigest() + '\n')
 run(assembly, 'pnpm', '--filter', '@livestore/adapter-web...', '--filter', '@livestore/react...',
-    '--filter', '@livestore/livestore...', 'install', '--frozen-lockfile')
+    '--filter', '@livestore/livestore...', '--filter', '@livestore/sync-cf...', 'install', '--frozen-lockfile')
 run(platform, 'pnpm', 'install', '--frozen-lockfile', '--strict-peer-dependencies')
-for folder, packages in [(assembly, ['livestore', 'adapter-web', 'react', 'framework-toolkit']),
+for folder, packages in [(assembly, ['livestore', 'adapter-web', 'react', 'framework-toolkit', 'sync-cf']),
                          (platform, ['adapter-node', 'adapter-expo'])]:
     run(folder, 'node', 'node_modules/typescript/bin/tsc', '--build', '--force', '--pretty', 'false',
         *[prefix + name for name in packages])
@@ -116,7 +116,7 @@ def suite(folder, name, *args):
         '--outputFile.json=' + str(reports / (name + '.json')), *args)
 
 suite(assembly, 'recovery', '--root', 'tests/package-common', 'persistence-recovery', 'query-dependent-replay')
-for name in ['common', 'livestore', 'react', 'adapter-web', 'sqlite-wasm', 'webmesh']:
+for name in ['common', 'livestore', 'react', 'adapter-web', 'sqlite-wasm', 'webmesh', 'sync-cf']:
     suite(assembly, name, '--config', prefix + name + '/vitest.config.ts')
 for name in ['adapter-node', 'adapter-expo']:
     suite(platform, name, '--config', prefix + name + '/vitest.config.ts')
