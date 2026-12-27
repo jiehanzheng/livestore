@@ -20,6 +20,7 @@ export const openSnapshotSession: (options: Options) => Effect.Effect<
     sqliteDb: SqliteDb
     snapshotByteLength: number
     migrationsReport: MigrationsReport
+    persisted: boolean
     pull: Stream.Stream<typeof ClientSessionLeaderThreadProxy.PullItem.Type>
   },
   SqliteError | AdapterError,
@@ -71,5 +72,5 @@ export const openSnapshotSession: (options: Options) => Effect.Effect<
     // ClientSessionSyncProcessor repeats normally completed pulls. Ownership loss must close, never reattach stale bytes.
     Stream.concat(Stream.die(new AdmittedOwnerEndedError({}))),
   )
-  return { sqliteDb, pull, migrationsReport: admission.migrationsReport, snapshotByteLength }
+  return { sqliteDb, pull, migrationsReport: admission.migrationsReport, persisted: admission.persisted === true, snapshotByteLength }
 })

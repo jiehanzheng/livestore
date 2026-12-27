@@ -237,7 +237,7 @@ export const makeSingleTabAdapter =
           )
 
           // Get initial snapshot (either from fast-path or from worker)
-          const { sqliteDb, snapshotByteLength, migrationsReport, pull } = yield* openSnapshotSession({
+          const { sqliteDb, snapshotByteLength, migrationsReport, persisted, pull } = yield* openSnapshotSession({
             expectedProjection: StateSnapshot.getProjectionIdentity(schema),
             // A stock OPFS image has no live owner proof. Only the elected leader can admit a snapshot.
             candidate: undefined,
@@ -308,8 +308,7 @@ export const makeSingleTabAdapter =
             initialState: {
               leaderHead: initialLeaderHead,
               migrationsReport,
-              storageMode:
-                storageOptions.requirePersistence === true || opfsWarning === undefined ? 'persisted' : 'in-memory',
+              storageMode: persisted ? 'persisted' : 'in-memory',
             },
 
             getSourceBackendId: runInWorker('GetSourceBackendId', innerWorker.GetSourceBackendId({})),

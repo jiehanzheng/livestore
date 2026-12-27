@@ -328,13 +328,12 @@ const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema, s
           }).pipe(provideLeaderThread),
         OpenSession: (request) =>
           Effect.gen(function* () {
-            if (request.requirePersistence === true) {
-              const stateDb = yield* StateSqliteDb.StateSqliteDb
-              if (stateDb.metadata._tag !== 'opfs') {
-                return yield* UnknownError.make({
-                  cause: 'Persistent LiveStore storage is required, but the leader uses in-memory storage',
-                })
-              }
+            const stateDb = yield* StateSqliteDb.StateSqliteDb
+            const persisted = stateDb.metadata._tag === 'opfs'
+            if (request.requirePersistence === true && persisted === false) {
+              return yield* UnknownError.make({
+                cause: 'Persistent LiveStore storage is required, but the leader uses in-memory storage',
+              })
             }
             const { syncProcessor, initialState } = yield* LeaderThreadCtx
             const { admission, queue } = yield* syncProcessor.openSession(request)
@@ -342,7 +341,7 @@ const makeWorkerRunnerInner = ({ schema, sync: syncOptions, syncPayloadSchema, s
               Stream.succeed({
                 ...admission,
                 migrationsReport: initialState.migrationsReport,
-                ...(request.requirePersistence === true ? { persisted: true as const } : {}),
+                ...(persisted ? { persisted: true as const } : {}),
               }),
               Stream.fromQueue(queue).pipe(Stream.map((item) => ({ _tag: 'Pull' as const, item }))),
             )
