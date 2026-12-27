@@ -1,6 +1,6 @@
 """Build the standalone SDK in an empty directory outside the checkout."""
 from pathlib import Path
-import hashlib, json, os, shutil, subprocess, sys
+import hashlib, json, shutil, subprocess, sys
 
 here = Path(__file__).resolve().parent
 repo = here.parents[1]
@@ -34,10 +34,7 @@ def write(folder, name, metadata):
     (folder / prefix / name / 'package.json').write_text(json.dumps(metadata, indent=2) + '\n')
 
 def run(folder, *args):
-    env = os.environ.copy()
-    key = 'PNPM_STOCK' if folder == assembly else 'PNPM_PLATFORM'
-    env['PATH'] = str(Path(env[key]).absolute().parent) + os.pathsep + env['PATH']
-    subprocess.run(args, cwd=folder, env=env, check=True)
+    subprocess.run(args, cwd=folder, check=True)
 
 if root.is_relative_to(repo):
     raise SystemExit('Use a fresh output directory outside the source tree')
@@ -82,9 +79,8 @@ for name in ['adapter-node', 'adapter-expo']:
         copy(repo / folder / item, platform / folder / item)
 for item in ['tests/package-common/src/retained', 'tests/package-common/vitest.config.ts']:
     copy(repo / item, assembly / item)
-for tools in ['stock-tools', 'platform-tools']:
-    for item in ['package.json', 'package-lock.json']:
-        copy(here / tools / item, root / tools / item)
+for item in ['package.json', 'package-lock.json']:
+    copy(here / 'stock-tools' / item, root / 'stock-tools' / item)
 for file in ['boundary.mjs', 'export.mjs', 'build.py', 'check-export.py', 'verify.sh']:
     shutil.copy2(here / file, root / file)
 # Bind the actual build inputs independent of VCS metadata, timestamps and archive paths.

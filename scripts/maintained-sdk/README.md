@@ -9,13 +9,13 @@ sh scripts/maintained-sdk/verify.sh /absolute/new-output
 ```
 
 Use `verified/stable-sdk` only after the command succeeds. Keep the inventory,
-`verified/source.sha256` and the nine JSON files in `verified/reports` with
+`verified/source.sha256` and the ten JSON files in `verified/reports` with
 the consumer test results. The source digest covers the staged build inputs.
 The package identity covers selected paths, permissions and file contents.
 The receipt is unsigned. Compare it against an independently trusted build.
 
-The bootstrap installs Node 24.22.3, Bun 1.3.13 and pnpm 12.15.0 for the
-stock workspace and pnpm 12.16.0 for the isolated platform workspace.
+The bootstrap installs Node 24.22.3, Bun 1.3.13 and pnpm 12.15.0 for both the
+stock and isolated platform workspaces.
 Both installs use frozen lockfiles. No Git metadata, earlier revision,
 global package-manager installation or generated manifest edit is needed.
 The shared package manifests derive from upstream. The staging step adds

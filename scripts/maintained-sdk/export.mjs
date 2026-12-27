@@ -20,7 +20,7 @@ function pack(shortName) {
   }
   // Compiler caches contain machine-local resolution paths.
   fs.rmSync(dir + '/dist/.tsbuildinfo', { force: true })
-  const result = execFileSync(process.env.PNPM_PLATFORM,
+  const result = execFileSync('pnpm',
     ['--dir', dir, 'pack', '--dry-run', '--json', '--ignore-workspace'], { encoding: 'utf8' })
   const paths = JSON.parse(result).files.map(file => file.path).sort()
   assert(paths.includes('package.json') && new Set(paths).size === paths.length)

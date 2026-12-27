@@ -7,12 +7,8 @@ fi
 producer=$(cd "$(dirname "$0")" && pwd -P)
 mkdir "$1"
 cd "$1"
-for tools in stock-tools platform-tools; do
-  mkdir "$tools"
-  cp "$producer/$tools/package.json" "$producer/$tools/package-lock.json" "$tools/"
-  npm ci --prefix "$PWD/$tools" --no-audit --no-fund
-done
+mkdir stock-tools
+cp "$producer/stock-tools/package.json" "$producer/stock-tools/package-lock.json" stock-tools/
+npm ci --prefix "$PWD/stock-tools" --no-audit --no-fund
 export PATH="$PWD/stock-tools/node_modules/.bin:$PATH"
-export PNPM_STOCK="$PWD/stock-tools/node_modules/.bin/pnpm"
-export PNPM_PLATFORM="$PWD/platform-tools/node_modules/.bin/pnpm"
 python3 "$producer/build.py" "$PWD/verified"
