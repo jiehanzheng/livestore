@@ -1,5 +1,5 @@
 import { BackendIdMismatchError, IsOfflineError, ServerAheadError, SyncBackend } from '@livestore/common'
-import { type CfTypes, toDurableObjectHandler } from '@livestore/common-cf'
+import { type CfTypes, emitStreamResponse, toDurableObjectHandler } from '@livestore/common-cf'
 import { EventSequenceNumber } from '@livestore/common/schema'
 import { Vitest } from '@livestore/utils-dev/node-vitest'
 import {
@@ -19,7 +19,8 @@ import {
 } from '@livestore/utils/effect'
 
 import { SyncDoRpc } from '../../common/do-rpc-schema.ts'
-import { makeDoRpcSync, type SyncBackendRpcStub } from './do-rpc-client.ts'
+import { SyncMessage } from '../../common/mod.ts'
+import { handleSyncUpdateRpc, makeDoRpcSync, type SyncBackendRpcStub } from './do-rpc-client.ts'
 
 Vitest.describe('DO-RPC sync client transport failures', () => {
   Vitest.effect('a retryable rejection fails the pull as offline after a backoff', () =>
@@ -226,6 +227,53 @@ Vitest.describe('DO-RPC sync client transport failures', () => {
     }),
   )
 
+  Vitest.effect('buffers an early live callback behind catch-up and assigns distinct subscription IDs', () =>
+    Effect.gen(function* () {
+      const state = {} as CfTypes.DurableObjectState
+      const ids: string[] = []
+      const history = pullResponse(SyncBackend.pageInfoNoMore)
+      const next = {
+        ...history,
+        batch: [{
+          ...history.batch[0]!,
+          eventEncoded: { ...event, seqNum: EventSequenceNumber.Global.make(2), parentSeqNum: event.seqNum },
+        }],
+      }
+
+      const stub = serve({
+        pull: (subscriptionId) => Stream.fromEffect(
+          Effect.gen(function* () {
+            if (subscriptionId === undefined) throw new Error('Missing subscription ID')
+            ids.push(subscriptionId)
+            yield* emitStreamResponse({
+              requestId: subscriptionId,
+              storeId: 'store',
+              callerContext: { bindingName: 'CLIENT_DO', durableObjectId: 'client-do' },
+              env: {
+                CLIENT_DO: {
+                  idFromString: (id: string) => id,
+                  get: () => ({ syncUpdateRpc: (payload: Uint8Array<ArrayBuffer>) => handleSyncUpdateRpc(state, payload) }),
+                },
+              },
+              schema: SyncMessage.PullResponse,
+              values: [next],
+            })
+            return history
+          }).pipe(Effect.orDie),
+        ),
+      })
+      const { backend } = yield* makeBackend([stub, stub, stub, stub], state)
+      for (let pull = 0; pull < 2; pull++) {
+        const received = yield* backend.pull(Option.none(), { live: true }).pipe(
+          Stream.take(2),
+          Stream.runCollect,
+        )
+        Vitest.expect(received.flatMap(({ batch }) => batch.map(({ eventEncoded }) => eventEncoded.seqNum))).toEqual([1, 2])
+      }
+      Vitest.expect(new Set(ids).size).toBe(2)
+    }),
+  )
+
   Vitest.effect('a live pull can remain idle after catch-up without reconnecting', () =>
     Effect.gen(function* () {
       const caughtUp = yield* Deferred.make<void>()
@@ -318,13 +366,16 @@ const rejectWith =
 /** Serves the real handler, so each call carries encoded responses exactly as a backend DO sends them. */
 const serve =
   (handlers: {
-    pull?: () => Stream.Stream<ReturnType<typeof pullResponse>, BackendIdMismatchError>
+    pull?: (subscriptionId: string | undefined) => Stream.Stream<ReturnType<typeof pullResponse>, BackendIdMismatchError>
     push?: () => Effect.Effect<{}, ServerAheadError>
   }): CallRpc =>
   (payload) =>
     toDurableObjectHandler(SyncDoRpc, {
       layer: SyncDoRpc.toLayer({
-        'SyncDoRpc.Pull': () => handlers.pull?.() ?? Stream.empty,
+        'SyncDoRpc.Pull': ({ rpcContext }) =>
+          (handlers.pull?.(rpcContext?.subscriptionId) ?? Stream.empty).pipe(
+            Stream.map((res) => ({ ...res, rpcRequestId: rpcContext?.subscriptionId ?? res.rpcRequestId })),
+          ),
         'SyncDoRpc.Push': () => handlers.push?.() ?? Effect.succeed({}),
         'SyncDoRpc.Ping': () => Effect.void,
         'SyncDoRpc.Unsubscribe': () => Effect.void,
@@ -357,7 +408,7 @@ const pageThenRejectWith =
   }
 
 /** Each supplied RPC implementation belongs to one stub, and stays attached if that stub is reused. */
-const makeBackend = (stubs: ReadonlyArray<CallRpc>) =>
+const makeBackend = (stubs: ReadonlyArray<CallRpc>, state = {} as CfTypes.DurableObjectState) =>
   Effect.gen(function* () {
     let nextStub = 0
     const backend = yield* makeDoRpcSync({
@@ -368,7 +419,7 @@ const makeBackend = (stubs: ReadonlyArray<CallRpc>) =>
         return { rpc } as unknown as SyncBackendRpcStub
       },
       // oxlint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- only live pulls read the DO state
-      durableObjectState: {} as CfTypes.DurableObjectState,
+      durableObjectState: state,
       durableObjectContext: { bindingName: 'CLIENT_DO', durableObjectId: 'client-do' },
     })({ storeId: 'store', clientId: 'client', payload: undefined }).pipe(
       Effect.provide(Layer.mergeAll(FetchHttpClient.layer, KeyValueStore.layerMemory)),

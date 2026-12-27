@@ -23,6 +23,7 @@ export class SyncDoRpc extends RpcGroup.make(
       /** Whether to keep the pull stream alive and wait for more events */
       rpcContext: Schema.optional(
         Schema.Struct({
+          subscriptionId: Schema.optional(Schema.String),
           callerContext: Schema.Struct({
             bindingName: Schema.String,
             durableObjectId: Schema.String,

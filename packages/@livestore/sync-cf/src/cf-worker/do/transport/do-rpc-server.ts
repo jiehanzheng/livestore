@@ -45,13 +45,13 @@ export const createDoRpcHandler = (
         Effect.gen({ self: this }, function* () {
           const { ctx } = yield* DoCtx.DoCtx
 
-          // TODO rename `req.rpcContext` to something more appropriate
-          if (req.rpcContext !== undefined) {
+          const live = req.rpcContext
+          const register = live === undefined ? undefined : () => {
             const subscription: RpcSubscription = {
               storeId: req.storeId,
               subscribedAt: Date.now(),
-              requestId: Headers.get(headers, 'x-rpc-request-id').pipe(Option.getOrThrow),
-              callerContext: req.rpcContext.callerContext,
+              requestId: live.subscriptionId ?? Headers.get(headers, 'x-rpc-request-id').pipe(Option.getOrThrow),
+              callerContext: live.callerContext,
               ...(req.payload !== undefined ? { payload: req.payload } : {}),
             }
             // Keyed by client DO id (not storeId — one backend serves many client DOs). The DO's synchronous KV
@@ -60,12 +60,20 @@ export const createDoRpcHandler = (
           }
 
           // DO-RPC doesn't have HTTP headers context - headers are undefined
-          return makeEndingPullStream({ req, payload: req.payload, headers: undefined })
+          // Legacy clients only install their route after history ends. Preserve their
+          // existing wire behavior until both sides support a preinstalled route.
+          if (live?.subscriptionId === undefined) register?.()
+          return makeEndingPullStream({
+            req,
+            payload: req.payload,
+            headers: undefined,
+            ...(live?.subscriptionId === undefined ? {} : { subscribe: register! }),
+          })
         }).pipe(
           Stream.unwrap,
           Stream.map((res) => ({
             ...res,
-            rpcRequestId: Headers.get(headers, 'x-rpc-request-id').pipe(Option.getOrThrow),
+            rpcRequestId: req.rpcContext?.subscriptionId ?? Headers.get(headers, 'x-rpc-request-id').pipe(Option.getOrThrow),
           })),
           Stream.provide(DoCtx.layer({ ...input, from: { storeId: req.storeId } })),
           Stream.mapError((cause) =>

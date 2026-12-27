@@ -1,11 +1,10 @@
 import { IsOfflineError, SyncBackend, UnknownError } from '@livestore/common'
 import { type CfTypes, DoRpcReadError, layerProtocolDurableObject } from '@livestore/common-cf'
 import { splitArrayBySize } from '@livestore/common/sync'
-import { shouldNeverHappen } from '@livestore/utils'
+import { nanoid } from '@livestore/utils/nanoid'
 import {
   Duration,
   Effect,
-  identity,
   Layer,
   Match,
   Option,
@@ -84,51 +83,56 @@ export const makeDoRpcSync =
       const backendIdHelper = yield* SyncBackend.makeBackendIdHelper
 
       const pull: SyncBackend.SyncBackend<SyncMetadata>['pull'] = (cursor, options) =>
-        rpcClient['SyncDoRpc.Pull']({
-          cursor: cursor.pipe(
-            Option.map((a) => ({
-              eventSequenceNumber: a.eventSequenceNumber,
-              backendId: backendIdHelper.get().pipe(Option.getOrThrow),
-            })),
-          ),
-          storeId,
-          rpcContext: options?.live === true ? { callerContext: durableObjectContext } : undefined,
+        Effect.gen(function* () {
+          const live = options?.live === true
+          const subscriptionId = live ? nanoid() : undefined
+          const routing = pullRoutingFor(durableObjectState)
+          const queue = subscriptionId === undefined ? undefined : yield* Effect.acquireRelease(
+            Queue.unbounded<SyncMessage.PullResponse>().pipe(
+              Effect.tap((queue) => Effect.sync(() => routing.set(subscriptionId, queue))),
+            ),
+            (queue) => Effect.sync(() => routing.delete(subscriptionId)).pipe(Effect.andThen(Queue.shutdown(queue))),
+          )
+
+          if (subscriptionId !== undefined) {
+            yield* Effect.addFinalizer(() =>
+              rpcClient['SyncDoRpc.Unsubscribe']({
+                storeId,
+                durableObjectId: durableObjectContext.durableObjectId,
+                requestId: subscriptionId,
+              }).pipe(Effect.timeout('5 seconds'), Effect.tapCauseLogPretty, Effect.ignore),
+            )
+          }
+
+          const history = rpcClient['SyncDoRpc.Pull']({
+            cursor: cursor.pipe(
+              Option.map((a) => ({
+                eventSequenceNumber: a.eventSequenceNumber,
+                backendId: backendIdHelper.get().pipe(Option.getOrThrow),
+              })),
+            ),
+            storeId,
+            rpcContext: subscriptionId === undefined ? undefined : { callerContext: durableObjectContext, subscriptionId },
+          }).pipe(
+            // Live callbacks may stay idle indefinitely. Only catch-up has a deadline.
+            Stream.timeoutOrElse({
+              duration: '60 seconds',
+              orElse: () =>
+                Stream.fail(new IsOfflineError({ cause: new Error('DO-RPC pull made no progress for 60 seconds') })),
+            }),
+          )
+          if (queue === undefined || subscriptionId === undefined) return history
+
+          return history.pipe(
+            Stream.tap((res) =>
+              res.rpcRequestId === subscriptionId
+                ? Effect.void
+                : Effect.fail(UnknownError.make({ cause: 'DO-RPC backend did not accept the live subscription ID' })),
+            ),
+            Stream.concat(Stream.fromQueue(queue).pipe(Stream.map((res) => ({ ...res, rpcRequestId: subscriptionId })))),
+          )
         }).pipe(
-          // Catch-up must make progress. Live callbacks below may legitimately remain idle indefinitely.
-          Stream.timeoutOrElse({
-            duration: '60 seconds',
-            orElse: () =>
-              Stream.fail(new IsOfflineError({ cause: new Error('DO-RPC pull made no progress for 60 seconds') })),
-          }),
-          options?.live === true
-            ? Stream.concatWithLastElement((res) =>
-                Effect.gen(function* () {
-                  if (res._tag === 'None')
-                    return shouldNeverHappen('There should at least be a no-more page info response')
-
-                  const requestId = res.value.rpcRequestId
-                  const routing = pullRoutingFor(durableObjectState)
-
-                  const queue = yield* Effect.acquireRelease(Queue.unbounded<SyncMessage.PullResponse>(), (queue) =>
-                    // Drop the routing entry on release so it can't outlive its (now shut-down) queue
-                    Effect.sync(() => routing.delete(requestId)).pipe(Effect.andThen(Queue.shutdown(queue))),
-                  )
-
-                  routing.set(requestId, queue)
-
-                  // Graceful shutdown only (eviction runs no finalizers); matched on requestId so a late send can't drop a newer pull's row
-                  yield* Effect.addFinalizer(() =>
-                    rpcClient['SyncDoRpc.Unsubscribe']({
-                      storeId,
-                      durableObjectId: durableObjectContext.durableObjectId,
-                      requestId,
-                    }).pipe(Effect.timeout('5 seconds'), Effect.tapCauseLogPretty, Effect.ignore),
-                  )
-
-                  return Stream.fromQueue(queue)
-                }).pipe(Stream.unwrap),
-              )
-            : identity,
+          Stream.unwrap,
           Stream.catchReason('RpcClientError', 'RpcClientDefect', (reason) =>
             Stream.fromEffect(classifyTransportFailure(reason.cause)),
           ),
