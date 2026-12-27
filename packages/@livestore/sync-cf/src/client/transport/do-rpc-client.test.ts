@@ -1,4 +1,4 @@
-import { BackendIdMismatchError, IsOfflineError, ServerAheadError, SyncBackend } from '@livestore/common'
+import { BackendIdMismatchError, IsOfflineError, ServerAheadError, SyncBackend, UnknownError } from '@livestore/common'
 import { type CfTypes, emitStreamResponse, toDurableObjectHandler } from '@livestore/common-cf'
 import { EventSequenceNumber } from '@livestore/common/schema'
 import { Vitest } from '@livestore/utils-dev/node-vitest'
@@ -274,6 +274,19 @@ Vitest.describe('DO-RPC sync client transport failures', () => {
     }),
   )
 
+  Vitest.effect('fails closed when a legacy DO-RPC server does not echo the live subscription ID', () =>
+    Effect.gen(function* () {
+      const stub = serve({
+        pull: () => Stream.make(pullResponse(SyncBackend.pageInfoNoMore)),
+        echoSubscriptionId: false,
+      })
+      const { backend } = yield* makeBackend([stub, stub])
+      const exit = yield* backend.pull(Option.none(), { live: true }).pipe(Stream.runCollect, Effect.exit)
+      Vitest.expect(failureOf(exit)).toBeInstanceOf(UnknownError)
+      Vitest.expect(failureOf(exit)).toMatchObject({ cause: 'DO-RPC backend did not accept the live subscription ID' })
+    }),
+  )
+
   Vitest.effect('a live pull can remain idle after catch-up without reconnecting', () =>
     Effect.gen(function* () {
       const caughtUp = yield* Deferred.make<void>()
@@ -368,13 +381,14 @@ const serve =
   (handlers: {
     pull?: (subscriptionId: string | undefined) => Stream.Stream<ReturnType<typeof pullResponse>, BackendIdMismatchError>
     push?: () => Effect.Effect<{}, ServerAheadError>
+    echoSubscriptionId?: boolean
   }): CallRpc =>
   (payload) =>
     toDurableObjectHandler(SyncDoRpc, {
       layer: SyncDoRpc.toLayer({
         'SyncDoRpc.Pull': ({ rpcContext }) =>
           (handlers.pull?.(rpcContext?.subscriptionId) ?? Stream.empty).pipe(
-            Stream.map((res) => ({ ...res, rpcRequestId: rpcContext?.subscriptionId ?? res.rpcRequestId })),
+            Stream.map((res) => ({ ...res, rpcRequestId: handlers.echoSubscriptionId === false ? res.rpcRequestId : rpcContext?.subscriptionId ?? res.rpcRequestId })),
           ),
         'SyncDoRpc.Push': () => handlers.push?.() ?? Effect.succeed({}),
         'SyncDoRpc.Ping': () => Effect.void,
